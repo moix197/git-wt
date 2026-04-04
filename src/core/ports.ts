@@ -1,0 +1,138 @@
+import fs from "node:fs";
+import path from "node:path";
+import { exec } from "../platform/shell.js";
+import { PORTS_FILENAME } from "../constants.js";
+import type { PortStore, PortsConfig } from "../types.js";
+
+function getPortsPath(): string {
+  const gitDir = exec("git", ["rev-parse", "--git-common-dir"]);
+  return path.join(gitDir, PORTS_FILENAME);
+}
+
+export function loadPortStore(): PortStore {
+  const portsPath = getPortsPath();
+  if (!fs.existsSync(portsPath)) {
+    return { allocations: {}, nextOffset: 1 };
+  }
+  return JSON.parse(fs.readFileSync(portsPath, "utf-8"));
+}
+
+export function savePortStore(store: PortStore): void {
+  const portsPath = getPortsPath();
+  fs.writeFileSync(portsPath, JSON.stringify(store, null, 2), "utf-8");
+}
+
+/**
+ * Allocate a port offset for a branch.
+ * If manualPort is provided, calculate the offset from it.
+ * Otherwise, auto-assign the next available offset.
+ */
+export function allocatePort(
+  branch: string,
+  config: PortsConfig,
+  manualPort?: number,
+): number {
+  const store = loadPortStore();
+
+  // Already allocated?
+  if (store.allocations[branch]) {
+    return store.allocations[branch].offset;
+  }
+
+  let offset: number;
+  if (manualPort !== undefined) {
+    offset = Math.floor((manualPort - config.basePort) / config.increment);
+    if (offset < 1) offset = store.nextOffset;
+  } else {
+    offset = store.nextOffset;
+  }
+
+  store.allocations[branch] = { branch, offset };
+  store.nextOffset = Math.max(store.nextOffset, offset) + 1;
+  savePortStore(store);
+
+  return offset;
+}
+
+export function deallocatePort(branch: string): void {
+  const store = loadPortStore();
+  delete store.allocations[branch];
+  savePortStore(store);
+}
+
+/**
+ * Get the actual port value for an env var given the offset.
+ */
+export function getPortValue(
+  envVar: string,
+  baseEnvContent: string,
+  offset: number,
+  config: PortsConfig,
+): number {
+  // Try to find the base value from the env content
+  const regex = new RegExp(`^${envVar}=(\\d+)`, "m");
+  const match = baseEnvContent.match(regex);
+  const baseValue = match ? parseInt(match[1], 10) : config.basePort;
+  return baseValue + offset * config.increment;
+}
+
+/**
+ * Rewrite port values in an .env file content string.
+ */
+export function rewritePorts(
+  envContent: string,
+  offset: number,
+  config: PortsConfig,
+): string {
+  let result = envContent;
+
+  for (const envVar of config.envVars) {
+    const regex = new RegExp(`^(${envVar})=(\\d+)`, "m");
+    const match = result.match(regex);
+    if (match) {
+      const baseValue = parseInt(match[2], 10);
+      const newValue = baseValue + offset * config.increment;
+      result = result.replace(regex, `$1=${newValue}`);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Rewrite ports in all .env files within a worktree directory.
+ */
+export function rewritePortsInWorktree(
+  worktreePath: string,
+  offset: number,
+  config: PortsConfig,
+): void {
+  rewriteEnvFile(path.join(worktreePath, ".env"), offset, config);
+
+  // Also handle apps/*/.env* pattern
+  const appsDir = path.join(worktreePath, "apps");
+  if (fs.existsSync(appsDir)) {
+    for (const app of fs.readdirSync(appsDir, { withFileTypes: true })) {
+      if (!app.isDirectory()) continue;
+      const appDir = path.join(appsDir, app.name);
+      for (const file of fs.readdirSync(appDir)) {
+        if (file.startsWith(".env")) {
+          rewriteEnvFile(path.join(appDir, file), offset, config);
+        }
+      }
+    }
+  }
+}
+
+function rewriteEnvFile(
+  filePath: string,
+  offset: number,
+  config: PortsConfig,
+): void {
+  if (!fs.existsSync(filePath)) return;
+  const content = fs.readFileSync(filePath, "utf-8");
+  const rewritten = rewritePorts(content, offset, config);
+  if (rewritten !== content) {
+    fs.writeFileSync(filePath, rewritten, "utf-8");
+  }
+}
