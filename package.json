@@ -1,6 +1,6 @@
 {
   "name": "@cl_moises/git-wt",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Cross-platform Git worktree manager for monorepos",
   "type": "module",
   "bin": {
@@ -12,7 +12,12 @@
     "test": "vitest run",
     "test:watch": "vitest"
   },
-  "keywords": ["git", "worktree", "monorepo", "windows"],
+  "keywords": [
+    "git",
+    "worktree",
+    "monorepo",
+    "windows"
+  ],
   "license": "MIT",
   "dependencies": {
     "commander": "^13.1.0"
