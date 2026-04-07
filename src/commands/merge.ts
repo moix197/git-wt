@@ -1,12 +1,12 @@
 import { Command } from "commander";
 import { exec } from "../platform/shell.js";
-import { getRepoRoot } from "../core/config.js";
 import { getWorktreeMeta, listWorktrees } from "../core/worktree.js";
 
 export const mergeCommand = new Command("merge")
   .description("Merge a worktree branch back into its source branch")
   .argument("<branch>", "Branch to merge")
   .option("--into <target>", "Override merge target (default: the --from branch)")
+  .option("--pull", "Fetch the target branch from origin before merging")
   .option("--remove", "Remove the worktree after successful merge")
   .action(async (branch: string, opts) => {
     // Look up metadata to find the source branch
@@ -24,19 +24,28 @@ export const mergeCommand = new Command("merge")
       process.exit(1);
     }
 
-    // Find the worktree path
+    // Find both worktrees: the feature branch and the target branch.
+    // We need each branch's actual checkout location so we can run git
+    // commands there directly, regardless of where git-wt was invoked from.
     const worktrees = listWorktrees();
-    const wt = worktrees.find((w) => w.branch === branch);
-    if (!wt) {
+    const featureWt = worktrees.find((w) => w.branch === branch);
+    if (!featureWt) {
+      console.error(`Error: No worktree found for branch '${branch}'.`);
+      process.exit(1);
+    }
+
+    const targetWt = worktrees.find((w) => w.branch === target);
+    if (!targetWt) {
       console.error(
-        `Error: No worktree found for branch '${branch}'.`,
+        `Error: Target branch '${target}' is not checked out in any worktree.\n` +
+        `Check it out first, or use --into to specify a different target.`,
       );
       process.exit(1);
     }
 
-    // Check for uncommitted changes in the worktree
+    // Check for uncommitted changes in the feature worktree
     try {
-      const status = exec("git", ["-C", wt.path, "status", "--porcelain"]);
+      const status = exec("git", ["-C", featureWt.path, "status", "--porcelain"]);
       if (status.length > 0) {
         console.error(
           `Error: Worktree '${branch}' has uncommitted changes. Commit or stash them first.`,
@@ -47,20 +56,34 @@ export const mergeCommand = new Command("merge")
       console.warn("Warning: Could not verify worktree cleanliness.");
     }
 
-    // Step 1: Merge the target INTO the feature branch (inside the worktree)
+    // Optionally fetch the target branch from origin
+    if (opts.pull) {
+      console.log(`Pulling latest '${target}' from origin...`);
+      try {
+        exec("git", ["-C", targetWt.path, "pull", "--ff-only"]);
+      } catch {
+        console.error(
+          `Error: Failed to pull '${target}' from origin. Resolve any issues and try again.`,
+        );
+        process.exit(1);
+      }
+    }
+
+    // Step 1: Merge the target INTO the feature branch (inside the feature worktree).
     // This ensures any conflicts are resolved in the worktree where the user works.
     console.log(`Merging '${target}' into '${branch}' (in worktree)...`);
     try {
-      exec("git", ["-C", wt.path, "merge", target]);
+      const mergeOutput = exec("git", ["-C", featureWt.path, "merge", target]);
+      if (mergeOutput) console.log(mergeOutput);
     } catch {
       // Merge conflicted — show the conflicted files and guide the user
       let conflictedFiles = "";
       try {
         conflictedFiles = exec("git", [
-          "-C", wt.path, "diff", "--name-only", "--diff-filter=U",
+          "-C", featureWt.path, "diff", "--name-only", "--diff-filter=U",
         ]);
       } catch {
-        // fallback: ignore if we can't list them
+        // ignore — best-effort listing
       }
 
       console.error(`\nMerge conflicts detected while merging '${target}' into '${branch}'.`);
@@ -68,32 +91,34 @@ export const mergeCommand = new Command("merge")
         console.error(`\nConflicted files:\n${conflictedFiles}`);
       }
       console.error(
-        `\nResolve the conflicts in the worktree at:\n  ${wt.path}\n` +
-        `Then commit the resolution and re-run:\n  git-wt merge ${branch}${opts.into ? ` --into ${target}` : ""}${opts.remove ? " --remove" : ""}`,
+        `\nResolve the conflicts in the worktree at:\n  ${featureWt.path}\n` +
+        `Then commit the resolution and re-run:\n  git-wt merge ${branch}${opts.into ? ` --into ${target}` : ""}${opts.pull ? " --pull" : ""}${opts.remove ? " --remove" : ""}`,
       );
       process.exit(1);
     }
 
     // Step 2: Fast-forward the target branch to include the feature branch.
-    // Since the feature branch now contains all of target's history, this is
-    // guaranteed to be a fast-forward.
-    const repoRoot = getRepoRoot();
+    // Run this in the worktree where the target is actually checked out, so
+    // we don't need to `checkout` (which would fail if target is checked out
+    // in a different worktree than where git-wt was invoked).
     console.log(`Fast-forwarding '${target}' to include '${branch}'...`);
     try {
-      exec("git", ["-C", repoRoot, "checkout", target]);
-      exec("git", ["-C", repoRoot, "merge", "--ff-only", branch]);
+      exec("git", ["-C", targetWt.path, "merge", "--ff-only", branch]);
       console.log(`Successfully merged '${branch}' into '${target}'.`);
-    } catch (error) {
+    } catch {
       console.error(
-        `Error: Fast-forward merge failed. This is unexpected — the feature branch ` +
-        `should already contain '${target}'. Check the state of both branches.`,
+        `Error: Fast-forward of '${target}' to '${branch}' failed.\n` +
+        `This is unexpected — the feature branch should already contain '${target}'.\n` +
+        `Check the state of both branches.`,
       );
       process.exit(1);
     }
 
-    // Optionally remove the worktree
+    // Optionally remove the worktree (and the now-merged branch)
     if (opts.remove) {
       const { removeCommand } = await import("./remove.js");
-      await removeCommand.parseAsync(["node", "git-wt", branch, "--force"]);
+      await removeCommand.parseAsync([
+        "node", "git-wt", branch, "--force", "--delete-branch",
+      ]);
     }
   });

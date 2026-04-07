@@ -2,12 +2,14 @@ import { Command } from "commander";
 import { listWorktrees, removeWorktree, removeWorktreeMeta } from "../core/worktree.js";
 import { deallocatePort } from "../core/ports.js";
 import { safeRemoveDir } from "../platform/fs.js";
+import { exec } from "../platform/shell.js";
 import * as readline from "node:readline";
 
 export const removeCommand = new Command("remove")
   .description("Remove a worktree safely")
   .argument("<branch>", "Branch name of the worktree to remove")
   .option("--force", "Skip confirmation prompt")
+  .option("--delete-branch", "Also delete the branch after removing the worktree")
   .action(async (branch: string, opts) => {
     const worktrees = listWorktrees();
     const wt = worktrees.find((w) => w.branch === branch);
@@ -35,12 +37,23 @@ export const removeCommand = new Command("remove")
       removeWorktree(wt.path);
     } catch {
       // Already removed by safeRemoveDir, just prune
-      const { exec } = await import("../platform/shell.js");
       exec("git", ["worktree", "prune"]);
     }
 
     deallocatePort(branch);
     removeWorktreeMeta(branch);
+
+    if (opts.deleteBranch) {
+      console.log(`Deleting branch '${branch}'...`);
+      try {
+        exec("git", ["branch", "-d", branch]);
+      } catch {
+        console.error(
+          `Warning: Could not delete branch '${branch}'. It may have unmerged commits.\n` +
+          `Use 'git branch -D ${branch}' to force-delete it if you're sure.`,
+        );
+      }
+    }
 
     console.log(`Worktree '${branch}' removed successfully.`);
   });
