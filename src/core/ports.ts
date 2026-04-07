@@ -136,3 +136,74 @@ function rewriteEnvFile(
     fs.writeFileSync(filePath, rewritten, "utf-8");
   }
 }
+
+/**
+ * Expand {repo} and {branch} tokens in a template string.
+ */
+function expandEnvTemplate(
+  template: string,
+  context: { repo: string; branch: string },
+): string {
+  return template
+    .replace(/\{repo\}/g, context.repo)
+    .replace(/\{branch\}/g, context.branch);
+}
+
+/**
+ * Set or append a single KEY=VALUE line in env file content.
+ * Replaces an existing line if present; otherwise appends to the end.
+ */
+export function setEnvVar(
+  envContent: string,
+  key: string,
+  value: string,
+): string {
+  const regex = new RegExp(`^${key}=.*$`, "m");
+  if (regex.test(envContent)) {
+    return envContent.replace(regex, `${key}=${value}`);
+  }
+  const sep = envContent.length === 0 || envContent.endsWith("\n") ? "" : "\n";
+  return `${envContent}${sep}${key}=${value}\n`;
+}
+
+/**
+ * Apply per-worktree unique env vars to all .env files in a worktree.
+ * Templates in values support {repo} and {branch} (sanitized).
+ * Walks the same set of .env files as rewritePortsInWorktree.
+ */
+export function applyUniqueEnvVars(
+  worktreePath: string,
+  vars: Record<string, string>,
+  context: { repo: string; branch: string },
+): void {
+  const entries = Object.entries(vars);
+  if (entries.length === 0) return;
+
+  const targets: string[] = [path.join(worktreePath, ".env")];
+
+  const appsDir = path.join(worktreePath, "apps");
+  if (fs.existsSync(appsDir)) {
+    for (const app of fs.readdirSync(appsDir, { withFileTypes: true })) {
+      if (!app.isDirectory()) continue;
+      const appDir = path.join(appsDir, app.name);
+      for (const file of fs.readdirSync(appDir)) {
+        if (file.startsWith(".env")) {
+          targets.push(path.join(appDir, file));
+        }
+      }
+    }
+  }
+
+  for (const filePath of targets) {
+    if (!fs.existsSync(filePath)) continue;
+    let content = fs.readFileSync(filePath, "utf-8");
+    const original = content;
+    for (const [key, template] of entries) {
+      const value = expandEnvTemplate(template, context);
+      content = setEnvVar(content, key, value);
+    }
+    if (content !== original) {
+      fs.writeFileSync(filePath, content, "utf-8");
+    }
+  }
+}

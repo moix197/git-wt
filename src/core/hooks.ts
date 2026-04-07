@@ -1,30 +1,33 @@
 import { execShell } from "../platform/shell.js";
-import type { PackageManager } from "../types.js";
+import type { HookContext } from "../types.js";
 
 /**
  * Expand tokens in a hook command string.
- * Currently supports: {pm} → detected package manager
+ * Supported tokens:
+ *   {pm}     → detected package manager
+ *   {repo}   → repo directory name
+ *   {branch} → sanitized branch name (slashes replaced with --)
  */
-export function expandTokens(
-  command: string,
-  packageManager: PackageManager,
-): string {
-  return command.replace(/\{pm\}/g, packageManager);
+export function expandTokens(command: string, context: HookContext): string {
+  return command
+    .replace(/\{pm\}/g, context.packageManager)
+    .replace(/\{repo\}/g, context.repo)
+    .replace(/\{branch\}/g, context.branch);
 }
 
 /**
- * Run postCreate hooks sequentially in the worktree directory.
+ * Run hooks sequentially in the given working directory.
  */
 export function runHooks(
   commands: string[],
-  worktreePath: string,
-  packageManager: PackageManager,
+  cwd: string,
+  context: HookContext,
 ): void {
   for (const cmd of commands) {
-    const expanded = expandTokens(cmd, packageManager);
+    const expanded = expandTokens(cmd, context);
     console.log(`Running: ${expanded}`);
     try {
-      execShell(expanded, { cwd: worktreePath, stdio: "inherit" });
+      execShell(expanded, { cwd, stdio: "inherit" });
     } catch (error) {
       console.error(`Hook failed: ${expanded}`);
       throw error;

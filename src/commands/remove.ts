@@ -1,6 +1,15 @@
+import path from "node:path";
 import { Command } from "commander";
-import { listWorktrees, removeWorktree, removeWorktreeMeta } from "../core/worktree.js";
+import {
+  listWorktrees,
+  removeWorktree,
+  removeWorktreeMeta,
+  sanitizeBranchForDir,
+} from "../core/worktree.js";
 import { deallocatePort } from "../core/ports.js";
+import { loadConfig, getRepoRoot } from "../core/config.js";
+import { detectEnvironment } from "../core/detect.js";
+import { runHooks } from "../core/hooks.js";
 import { safeRemoveDir } from "../platform/fs.js";
 import { exec } from "../platform/shell.js";
 import * as readline from "node:readline";
@@ -26,6 +35,29 @@ export const removeCommand = new Command("remove")
       if (!confirmed) {
         console.log("Cancelled.");
         return;
+      }
+    }
+
+    // Run preRemove hooks BEFORE any destructive action.
+    // The worktree still exists at this point so hooks can reach files in it.
+    const repoRoot = getRepoRoot();
+    const config = loadConfig(repoRoot);
+    if (config.preRemove.length > 0) {
+      const env = detectEnvironment(repoRoot);
+      const hookContext = {
+        packageManager: env.packageManager,
+        repo: path.basename(repoRoot),
+        branch: sanitizeBranchForDir(branch),
+      };
+      console.log("Running pre-remove hooks...");
+      try {
+        runHooks(config.preRemove, wt.path, hookContext);
+      } catch {
+        console.error(
+          `Pre-remove hooks failed. Worktree was NOT removed.\n` +
+          `Fix the hook or run 'git-wt remove ${branch} --force' after manual cleanup.`,
+        );
+        process.exit(1);
       }
     }
 

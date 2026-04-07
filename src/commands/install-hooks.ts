@@ -10,14 +10,17 @@ const GIT_WT_INSTRUCTIONS = `[${GIT_WT_MARKER}] git-wt — worktree manager for 
 Commands available:
 - git-wt create <branch> --from <ref> --local|--remote [--port <number>] — create a new worktree
 - git-wt list — list all worktrees with ports and metadata
-- git-wt merge <branch> [--into <target>] [--remove] — merge a worktree branch back
-- git-wt remove <branch> [--force] — safely remove a worktree
+- git-wt merge <branch> [--into <target>] [--pull] [--remove] — merge a worktree branch back
+- git-wt remove <branch> [--force] [--delete-branch] — safely remove a worktree
 
 Behavior:
 - When the user asks to work on a new feature/branch, ask if they want to create a git worktree using git-wt. If yes, propose the git-wt create command with appropriate --from and --local/--remote flags. Always let the user confirm before running.
-- When work is complete and tests pass, ask if the user wants to merge the worktree branch back using git-wt merge. If yes, propose the command and let the user confirm.
-- Never create or merge worktrees silently — always ask first.
-- Both --from and --local/--remote flags are required for git-wt create. Never omit them.`;
+- Both --from and --local/--remote flags are required for git-wt create. Never omit them.
+- If the repo's .git-wt.json defines env.unique (e.g. COMPOSE_PROJECT_NAME) or preRemove hooks, git-wt applies them automatically on create/remove. No manual docker-compose commands are needed from you for isolation or cleanup.
+- When work is complete and tests pass, ask if the user wants to merge the worktree back via git-wt merge. Use --pull if the target branch may be behind origin.
+- After a successful merge, ask if they want to remove the worktree. Prefer git-wt merge <branch> --remove (merges, removes the worktree, and deletes the branch in one step). For standalone removal of an already-merged worktree, use git-wt remove <branch> --delete-branch.
+- If git-wt merge reports conflicts, resolve them inside the worktree directory it points to, commit the resolution, then re-run the same git-wt merge command. Do not switch to the target branch manually to fix conflicts.
+- Never create, merge, or remove worktrees silently — always ask first.`;
 
 function getClaudeSettingsPath(): string {
   return join(homedir(), ".claude", "settings.json");

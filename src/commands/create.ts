@@ -9,7 +9,11 @@ import {
   sanitizeBranchForDir,
 } from "../core/worktree.js";
 import { applyFileRules } from "../core/files.js";
-import { allocatePort, rewritePortsInWorktree } from "../core/ports.js";
+import {
+  allocatePort,
+  rewritePortsInWorktree,
+  applyUniqueEnvVars,
+} from "../core/ports.js";
 import { runHooks } from "../core/hooks.js";
 import { exec } from "../platform/shell.js";
 
@@ -81,6 +85,17 @@ export const createCommand = new Command("create")
       console.log(`Allocated port: ${port}`);
     }
 
+    // Apply per-worktree unique env vars (e.g. COMPOSE_PROJECT_NAME)
+    const hookContext = {
+      packageManager: env.packageManager,
+      repo: repoName,
+      branch: sanitizedBranch,
+    };
+    if (Object.keys(config.env.unique).length > 0) {
+      console.log("Writing unique env vars...");
+      applyUniqueEnvVars(worktreePath, config.env.unique, hookContext);
+    }
+
     // Save metadata
     saveWorktreeMeta({
       branch,
@@ -93,7 +108,7 @@ export const createCommand = new Command("create")
     // Run postCreate hooks
     if (config.postCreate.length > 0) {
       console.log("Running post-create hooks...");
-      runHooks(config.postCreate, worktreePath, env.packageManager);
+      runHooks(config.postCreate, worktreePath, hookContext);
     }
 
     console.log(`\nWorktree created successfully!`);

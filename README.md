@@ -48,7 +48,8 @@ What happens:
 1. Creates the worktree at `../<repo>--<branch>/` (sibling directory)
 2. Copies `.env` files, symlinks `.vscode/`
 3. Allocates a unique port and rewrites `PORT`/`WS_PORT` in `.env`
-4. Runs `{pm} install` (detected package manager)
+4. Writes any configured unique env vars (e.g. `COMPOSE_PROJECT_NAME`) — see [Docker / Compose isolation](#docker--compose-isolation)
+5. Runs `{pm} install` (detected package manager)
 
 ### `git-wt list`
 
@@ -76,9 +77,9 @@ git-wt merge my-feature --into main
 git-wt merge my-feature --remove
 ```
 
-### `git-wt remove <branch> [--force]`
+### `git-wt remove <branch> [--force] [--delete-branch]`
 
-Safely remove a worktree. Unlinks all junctions/symlinks before recursive delete (critical on Windows).
+Safely remove a worktree. Unlinks all junctions/symlinks before recursive delete (critical on Windows). Runs any configured `preRemove` hooks first (in the worktree directory, before any files are deleted).
 
 ```bash
 # Interactive confirmation
@@ -86,7 +87,12 @@ git-wt remove my-feature
 
 # Skip confirmation
 git-wt remove my-feature --force
+
+# Also delete the branch ref after removing the worktree
+git-wt remove my-feature --delete-branch
 ```
+
+`git-wt merge --remove` automatically passes `--delete-branch` since the branch was just merged.
 
 ### `git-wt install-hooks`
 
@@ -136,9 +142,20 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
     "envVars": ["PORT", "WS_PORT"]
   },
 
-  // Commands to run after creating a worktree
-  // {pm} expands to the detected package manager
-  "postCreate": ["{pm} install"]
+  // Per-worktree unique env vars written to .env files.
+  // Templates support {repo} and {branch}. Defaults to {} (nothing written).
+  // Opt in for things like COMPOSE_PROJECT_NAME — see "Docker / Compose isolation".
+  "env": {
+    "unique": {}
+  },
+
+  // Commands to run after creating a worktree (cwd = worktree path).
+  // Tokens: {pm} (package manager), {repo}, {branch}
+  "postCreate": ["{pm} install"],
+
+  // Commands to run before removing a worktree (cwd = worktree path).
+  // Same tokens as postCreate. Defaults to [].
+  "preRemove": []
 }
 ```
 
@@ -166,6 +183,33 @@ Worktree 2:       PORT=3200   WS_PORT=4201
 Port state is stored in `.git/git-wt-ports.json` (shared across worktrees, never committed). Use `--port` to override the auto-assigned value.
 
 Only env vars listed in `ports.envVars` are rewritten. Shared services (e.g., Redis on 6379) are left untouched.
+
+## Docker / Compose isolation
+
+If your project uses `docker compose` for local dev, sibling worktrees will collide by default — they'll share the same containers, networks, and named volumes (because compose derives the project name from the directory or a hardcoded `name:`). The result: two worktrees end up talking to the same Redis instance, the same Postgres data, the same network, and stopping one tears down the other.
+
+The fix is to give each worktree a unique `COMPOSE_PROJECT_NAME` and clean up its containers when the worktree is removed. `git-wt` doesn't run `docker` itself — it just provides the two extension points you need:
+
+```json
+{
+  "env": {
+    "unique": {
+      "COMPOSE_PROJECT_NAME": "{repo}-{branch}"
+    }
+  },
+  "preRemove": [
+    "docker compose -p {repo}-{branch} down -v"
+  ]
+}
+```
+
+With this config:
+- On `git-wt create`, `COMPOSE_PROJECT_NAME=<repo>-<branch>` is written into the worktree's `.env`. When you run `docker compose up` from inside the worktree, compose picks it up automatically and namespaces all containers/networks/volumes.
+- On `git-wt remove`, the `preRemove` hook tears down the worktree's compose project (`-v` also drops its volumes), leaving the main repo's containers and state untouched.
+
+**Prerequisite**: `docker compose` only honors `COMPOSE_PROJECT_NAME` if your compose file does NOT have an explicit top-level `name:` field. A hardcoded `name: myapp` overrides the env var. If your compose file has one, either remove it or change it to `name: ${COMPOSE_PROJECT_NAME:-myapp}` so it falls back when the var isn't set.
+
+This pattern isn't docker-specific. The same `env.unique` + `preRemove` combo works for any tool that needs a unique project/namespace per worktree (k8s namespaces, podman, devcontainers, etc.).
 
 ## Claude Code Integration
 

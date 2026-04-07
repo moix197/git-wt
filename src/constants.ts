@@ -20,5 +20,9 @@ export const DEFAULT_CONFIG: GitWtConfig = {
     increment: 100,
     envVars: ["PORT", "WS_PORT"],
   },
+  env: {
+    unique: {},
+  },
   postCreate: ["{pm} install"],
+  preRemove: [],
 };

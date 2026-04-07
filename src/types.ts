@@ -12,11 +12,28 @@ export interface PortsConfig {
   envVars: string[];
 }
 
+export interface EnvConfig {
+  /**
+   * Per-worktree unique env vars. Templates support {repo} and {branch}.
+   * Each entry is written to .env files in the worktree (replacing existing
+   * lines or appending). Useful for things like COMPOSE_PROJECT_NAME.
+   */
+  unique: Record<string, string>;
+}
+
+export interface HookContext {
+  packageManager: PackageManager;
+  repo: string;
+  branch: string;
+}
+
 export interface GitWtConfig {
   worktreeDir: string;
   files: FileRule[];
   ports: PortsConfig;
+  env: EnvConfig;
   postCreate: string[];
+  preRemove: string[];
 }
 
 export type PackageManager = "npm" | "pnpm" | "yarn" | "bun";

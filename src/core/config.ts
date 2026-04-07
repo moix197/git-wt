@@ -26,6 +26,13 @@ export function loadConfig(repoRoot?: string): GitWtConfig {
       ...DEFAULT_CONFIG.ports,
       ...userConfig.ports,
     },
+    env: {
+      unique: {
+        ...DEFAULT_CONFIG.env.unique,
+        ...userConfig.env?.unique,
+      },
+    },
     postCreate: userConfig.postCreate ?? DEFAULT_CONFIG.postCreate,
+    preRemove: userConfig.preRemove ?? DEFAULT_CONFIG.preRemove,
   };
 }
