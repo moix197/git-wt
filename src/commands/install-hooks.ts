@@ -45,27 +45,48 @@ function saveSettings(
   writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf-8");
 }
 
+/**
+ * Strip the git-wt block from a customInstructions string. Returns the
+ * remaining content (trimmed of leading/trailing newlines) or empty string
+ * if the block was the only content. Returns the original string unchanged
+ * if no marker is present.
+ */
+function stripGitWtBlock(existing: string): string {
+  if (!existing.includes(GIT_WT_MARKER)) return existing;
+  const markerStart = existing.indexOf(`[${GIT_WT_MARKER}]`);
+  const before = existing.substring(0, markerStart);
+  const afterMarker = existing.substring(markerStart);
+  const blockEnd = afterMarker.search(/\n\n\[/);
+  const after = blockEnd === -1 ? "" : afterMarker.substring(blockEnd + 2);
+  return (before + after).replace(/^\n+|\n+$/g, "");
+}
+
 export function installHooks(settingsPath?: string): void {
   const path = settingsPath ?? getClaudeSettingsPath();
   const settings = loadSettings(path);
 
-  // Read existing custom instructions
   const existing = (settings["customInstructions"] as string) ?? "";
+  const hadExistingBlock = existing.includes(GIT_WT_MARKER);
 
-  // Check if already installed
-  if (existing.includes(GIT_WT_MARKER)) {
-    console.log("git-wt hooks are already installed in Claude Code settings.");
+  // If a git-wt block already exists, check whether it's already up to date.
+  // Otherwise, strip it so we can re-insert the latest version.
+  if (hadExistingBlock && existing.includes(GIT_WT_INSTRUCTIONS)) {
+    console.log("git-wt hooks are already up to date in Claude Code settings.");
     return;
   }
 
-  // Append git-wt instructions
-  const updated = existing
-    ? existing + "\n\n" + GIT_WT_INSTRUCTIONS
+  const cleaned = stripGitWtBlock(existing);
+  const updated = cleaned
+    ? cleaned + "\n\n" + GIT_WT_INSTRUCTIONS
     : GIT_WT_INSTRUCTIONS;
 
   settings["customInstructions"] = updated;
   saveSettings(path, settings);
-  console.log("git-wt hooks installed in Claude Code settings.");
+  if (hadExistingBlock) {
+    console.log("git-wt hooks updated in Claude Code settings.");
+  } else {
+    console.log("git-wt hooks installed in Claude Code settings.");
+  }
   console.log(`Settings file: ${path}`);
 }
 
@@ -85,15 +106,7 @@ export function uninstallHooks(settingsPath?: string): void {
     return;
   }
 
-  // Remove the git-wt block (marker to end of block)
-  const markerStart = existing.indexOf(`[${GIT_WT_MARKER}]`);
-  const before = existing.substring(0, markerStart);
-  // Find the end of the git-wt block — it ends at the next double newline or end of string
-  const afterMarker = existing.substring(markerStart);
-  const blockEnd = afterMarker.search(/\n\n\[/);
-  const after = blockEnd === -1 ? "" : afterMarker.substring(blockEnd + 2);
-
-  const updated = (before + after).replace(/^\n+|\n+$/g, "");
+  const updated = stripGitWtBlock(existing);
 
   if (updated) {
     settings["customInstructions"] = updated;
