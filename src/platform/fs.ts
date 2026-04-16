@@ -72,6 +72,19 @@ export function safeSymlink(target: string, link: string): void {
     fs.mkdirSync(linkDir, { recursive: true });
   }
 
+  // Remove existing entry at link path — may be tracked in git and materialized
+  // by `git worktree add`, or a stale symlink from a prior run.
+  try {
+    const existing = fs.lstatSync(link);
+    if (existing.isSymbolicLink() || existing.isFile()) {
+      fs.unlinkSync(link);
+    } else if (existing.isDirectory()) {
+      safeRemoveDir(link);
+    }
+  } catch {
+    // Doesn't exist — nothing to remove
+  }
+
   if (process.platform === "win32") {
     const stats = fs.statSync(resolvedTarget);
     if (stats.isDirectory()) {
