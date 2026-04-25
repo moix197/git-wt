@@ -8,12 +8,14 @@ import {
   uninstallHooksCommand,
 } from "./commands/install-hooks.js";
 
+const VERSION = process.env.GIT_WT_VERSION ?? "0.0.0";
+
 const program = new Command();
 
 program
   .name("git-wt")
   .description("Cross-platform Git worktree manager for monorepos")
-  .version("0.1.0");
+  .version(VERSION);
 
 program.addCommand(createCommand);
 program.addCommand(listCommand);

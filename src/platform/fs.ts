@@ -91,7 +91,17 @@ export function safeSymlink(target: string, link: string): void {
       // Use junction for directories on Windows — no admin needed
       fs.symlinkSync(resolvedTarget, link, "junction");
     } else {
-      fs.symlinkSync(resolvedTarget, link, "file");
+      try {
+        fs.symlinkSync(resolvedTarget, link, "file");
+      } catch (err) {
+        // File symlinks on Windows require admin or Developer Mode.
+        // Fall back to copying so the file still lands in the worktree.
+        if ((err as NodeJS.ErrnoException).code === "EPERM") {
+          fs.copyFileSync(resolvedTarget, link);
+        } else {
+          throw err;
+        }
+      }
     }
   } else {
     fs.symlinkSync(resolvedTarget, link);
