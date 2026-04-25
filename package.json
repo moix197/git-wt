@@ -1,6 +1,6 @@
 {
   "name": "@cl_moises/git-wt",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Cross-platform Git worktree manager for monorepos",
   "type": "module",
   "bin": {
