@@ -36,3 +36,9 @@ REDIS_URL=redis://localhost:6379
 export const SAMPLE_ENV_LOCAL = `SECRET_KEY=abc123
 PORT=3000
 `;
+
+export const SAMPLE_ENV_WITH_URLS = `WS_PORT=4001
+REALTIME_URL=http://localhost:4001
+NEXT_PUBLIC_REALTIME_WS_URL=ws://localhost:4001
+GMAIL_REDIRECT_URI=http://localhost:3000/api/cb
+`;

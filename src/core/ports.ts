@@ -77,6 +77,24 @@ export function getPortValue(
 }
 
 /**
+ * Bump the `:<port>` segment inside a URL-valued env var.
+ * The non-greedy prefix lands on the colon that immediately precedes digits,
+ * so the scheme colon (e.g. `http:`) is skipped and any trailing path is kept.
+ */
+function bumpUrlPort(
+  content: string,
+  envVar: string,
+  offset: number,
+  increment: number,
+): string {
+  const regex = new RegExp(`^(${envVar}=.*?:)(\\d+)`, "m");
+  const match = content.match(regex);
+  if (!match) return content;
+  const newValue = parseInt(match[2], 10) + offset * increment;
+  return content.replace(regex, `$1${newValue}`);
+}
+
+/**
  * Rewrite port values in an .env file content string.
  */
 export function rewritePorts(
@@ -94,6 +112,10 @@ export function rewritePorts(
       const newValue = baseValue + offset * config.increment;
       result = result.replace(regex, `$1=${newValue}`);
     }
+  }
+
+  for (const envVar of config.urlEnvVars ?? []) {
+    result = bumpUrlPort(result, envVar, offset, config.increment);
   }
 
   return result;

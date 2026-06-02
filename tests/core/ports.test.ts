@@ -1,6 +1,10 @@
 import { describe, it, expect } from "vitest";
 import { rewritePorts } from "../../src/core/ports.js";
-import { DEFAULT_PORTS_CONFIG, SAMPLE_ENV_CONTENT } from "../helpers/fixtures.js";
+import {
+  DEFAULT_PORTS_CONFIG,
+  SAMPLE_ENV_CONTENT,
+  SAMPLE_ENV_WITH_URLS,
+} from "../helpers/fixtures.js";
 
 describe("core/ports", () => {
   describe("rewritePorts", () => {
@@ -44,6 +48,50 @@ describe("core/ports", () => {
       const config = { ...DEFAULT_PORTS_CONFIG, envVars: [] };
       const result = rewritePorts(SAMPLE_ENV_CONTENT, 1, config);
       expect(result).toBe(SAMPLE_ENV_CONTENT);
+    });
+
+    it("ignores urlEnvVars when undefined (backward compat)", () => {
+      const result = rewritePorts(SAMPLE_ENV_WITH_URLS, 1, DEFAULT_PORTS_CONFIG);
+      // WS_PORT is numeric and listed → bumped; URLs left untouched
+      expect(result).toContain("WS_PORT=4101");
+      expect(result).toContain("REALTIME_URL=http://localhost:4001");
+    });
+  });
+
+  describe("rewritePorts — urlEnvVars", () => {
+    const config = {
+      ...DEFAULT_PORTS_CONFIG,
+      urlEnvVars: ["REALTIME_URL", "NEXT_PUBLIC_REALTIME_WS_URL"],
+    };
+
+    it("bumps the :port embedded in a URL by offset*increment", () => {
+      const result = rewritePorts(SAMPLE_ENV_WITH_URLS, 1, config);
+      expect(result).toContain("REALTIME_URL=http://localhost:4101");
+    });
+
+    it("rewrites multiple URL vars in one pass", () => {
+      const result = rewritePorts(SAMPLE_ENV_WITH_URLS, 1, config);
+      expect(result).toContain("REALTIME_URL=http://localhost:4101");
+      expect(result).toContain("NEXT_PUBLIC_REALTIME_WS_URL=ws://localhost:4101");
+    });
+
+    it("preserves scheme and trailing path", () => {
+      const withPath = "API_URL=http://localhost:3000/api/cb\n";
+      const result = rewritePorts(withPath, 1, {
+        ...DEFAULT_PORTS_CONFIG,
+        urlEnvVars: ["API_URL"],
+      });
+      expect(result).toBe("API_URL=http://localhost:3100/api/cb\n");
+    });
+
+    it("leaves URL vars not listed in urlEnvVars untouched", () => {
+      const result = rewritePorts(SAMPLE_ENV_WITH_URLS, 1, config);
+      expect(result).toContain("GMAIL_REDIRECT_URI=http://localhost:3000/api/cb");
+    });
+
+    it("applies correct offset for multiple worktrees", () => {
+      const result = rewritePorts(SAMPLE_ENV_WITH_URLS, 2, config);
+      expect(result).toContain("REALTIME_URL=http://localhost:4201");
     });
   });
 });

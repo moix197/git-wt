@@ -10,6 +10,8 @@ export interface PortsConfig {
   basePort: number;
   increment: number;
   envVars: string[];
+  /** Env vars whose value embeds a port as `:<port>` inside a URL (e.g. REALTIME_URL). */
+  urlEnvVars?: string[];
 }
 
 export interface EnvConfig {

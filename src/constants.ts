@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG: GitWtConfig = {
     basePort: 3000,
     increment: 100,
     envVars: ["PORT", "WS_PORT"],
+    urlEnvVars: [],
   },
   env: {
     unique: {},

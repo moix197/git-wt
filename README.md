@@ -139,7 +139,10 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
     "enabled": true,
     "basePort": 3000,
     "increment": 100,
-    "envVars": ["PORT", "WS_PORT"]
+    "envVars": ["PORT", "WS_PORT"],
+    // Vars whose value embeds a port inside a URL (e.g. http://localhost:4001).
+    // The :<port> segment is bumped by the same offset; scheme + path preserved.
+    "urlEnvVars": ["REALTIME_URL", "NEXT_PUBLIC_REALTIME_WS_URL"]
   },
 
   // Per-worktree unique env vars written to .env files.
@@ -183,6 +186,15 @@ Worktree 2:       PORT=3200   WS_PORT=4201
 Port state is stored in `.git/git-wt-ports.json` (shared across worktrees, never committed). Use `--port` to override the auto-assigned value.
 
 Only env vars listed in `ports.envVars` are rewritten. Shared services (e.g., Redis on 6379) are left untouched.
+
+`envVars` only matches bare-integer values (`WS_PORT=4001`). For a port embedded in a URL (`REALTIME_URL=http://localhost:4001`), list the var under `ports.urlEnvVars` instead — git-wt bumps the `:<port>` segment by the same offset, preserving the scheme and any trailing path:
+
+```
+Main worktree:    REALTIME_URL=http://localhost:4001
+Worktree 1:       REALTIME_URL=http://localhost:4101
+```
+
+**Caveat:** don't add app/OAuth callback URLs (`BASE_URL`, `NEXTAUTH_URL`, `GMAIL_REDIRECT_URI`, …) to `urlEnvVars` — those ports are registered as redirect URIs with external providers, so bumping them breaks the OAuth flow inside the worktree.
 
 ## Docker / Compose isolation
 
