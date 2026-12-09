@@ -194,7 +194,18 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
   //      reset away, and every stash entry, not only the latest):
   //      `git rev-list --all --reflog --full-history`. A checkout, reset,
   //      rebase, bisect or `git-wt merge` to such a commit would write into
-  //      or delete the main checkout's copy through the link.
+  //      or delete the main checkout's copy through the link;
+  //   4. no version of a .gitignore that applies to the path (the root one,
+  //      or one in a parent directory such as ".suite/.gitignore", any case)
+  //      in any commit of that history can re-include it: a `!` pattern
+  //      such as `!data/`, or a whitelist (`*`, `!*/`). .gitignore files
+  //      outrank info/exclude (below), so on such a commit the linked
+  //      content would be untracked, not ignored, and `add -A` + `reset
+  //      --hard` or `stash -u` would delete it in the main checkout. Each
+  //      version containing a `!` is evaluated with real git (`check-ignore`
+  //      in a scratch repository); negations that cannot match the path
+  //      itself (`!.env.example`, `!src/keep.txt`, `!*.json` when `*`
+  //      already excludes the whole directory) do not block.
   // Otherwise nothing is created and one line is printed, e.g.
   //   Skipping 'data' (symlink): it is not gitignored in the main checkout,
   //   so it was not linked (...). Add it to .gitignore in the main checkout
@@ -203,13 +214,19 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
   //   under it), so it was not linked: ...
   //   Skipping '.suite/verified' (symlink): commit 1a2b3c4 adds, changes or
   //   removes '.suite' as a file (not a directory), so it was not linked: ...
+  //   Skipping 'data' (symlink): commit 1a2b3c4 has a version of
+  //   '.gitignore' that can re-include it (a '!' pattern), so it was not
+  //   linked: ...
   // If git cannot answer any of these checks, the rule is skipped as well.
   // Whenever a link is created, an exact `/path` line (e.g. `/data`) is
-  // added to .git/info/exclude, once. That file is shared: the path is then
-  // ignored in the main checkout and in every worktree, on every branch,
-  // including branches whose .gitignore does not mention it. So a worktree
-  // on such a branch will not show untracked files under that path as
-  // dirty (and `git-wt remove` will not count them). As the line is only
+  // added to .git/info/exclude, once. That file is shared by the main
+  // checkout and every worktree, so the path stays ignored on branches
+  // whose .gitignore does not mention it, such as older branches. It does
+  // not win over a .gitignore that re-includes the path: check 4 makes sure
+  // no commit that existed at create has one, but a negation committed (or
+  // fetched) later is not guarded. So a worktree on such a branch will not
+  // show untracked files under that path as dirty (and `git-wt remove`
+  // will not count them). As the line is only
   // written for a path the main checkout already ignores, it hides nothing
   // there that was not hidden before. Whether the link really is ignored is
   // checked with `git check-ignore` after it is created; if not, or if the
@@ -266,7 +283,7 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
 
 **Behaviour change:** earlier versions replaced a tracked `.vscode/`, `.claude/` or `CLAUDE.md` in the new worktree with a link to the main checkout. Now every rule skips paths that are tracked in the worktree (with a warning), so in repositories that commit those, each worktree keeps its own checked-out copy and nothing is shared. A `copy` rule over a tracked path (e.g. a committed `.env.example` matched by `.env.*`) is skipped the same way; untracked paths are still copied as before.
 
-**Behaviour change:** `.claude/`, `.vscode/` and `CLAUDE.md` (and any path of your own `symlink` rules) are now linked **only when the main checkout gitignores them and no commit (on any ref or reflog) ever tracked them or a parent directory of them as a file**. Earlier versions also linked them when they were merely untracked; an untracked, non-ignored `.claude/` or `.vscode/` is now skipped with a warning, and the worktree has none. Add the path to `.gitignore` in the main checkout to share it. (On Windows without Developer Mode, a file such as `CLAUDE.md` that cannot be symlinked is copied instead, under the same conditions.)
+**Behaviour change:** `.claude/`, `.vscode/` and `CLAUDE.md` (and any path of your own `symlink` rules) are now linked **only when the main checkout gitignores them, no commit (on any ref or reflog) ever tracked them or a parent directory of them as a file, and no version of an applicable `.gitignore` in those commits can re-include them**. Earlier versions also linked them when they were merely untracked; an untracked, non-ignored `.claude/` or `.vscode/` is now skipped with a warning, and the worktree has none. Add the path to `.gitignore` in the main checkout to share it. (On Windows without Developer Mode, a file such as `CLAUDE.md` that cannot be symlinked is copied instead, under the same conditions.)
 
 | What | Strategy | Why |
 |------|----------|-----|
@@ -280,11 +297,13 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
 
 ### Linked directories are shared, not protected
 
-A linked directory is the main checkout's directory. The rules above do not keep every git operation off linked content. What is checked, once, at `create`: that the main checkout ignores the path, and that no commit already in the history (all refs and all reflogs, see above) tracks the path or anything under it, or tracks one of its parent directories as a file. Given that, and the `info/exclude` line, ordinary staging, commits, checkouts, resets, stashes and merges in the worktree, to commits that existed at `create`, leave the linked content alone. What is not checked: commits created later (in any worktree, or fetched) that track something under the path or a parent of it as a file, and a later checkout, reset or merge to them; `git add -f` of a path under the link (which tracks main's file; a later checkout or reset then writes through the link); and anything that acts on the content inside the link, which acts on the main checkout's copy and on every other worktree that links it. That includes editing or deleting files there, build tools writing into it, `git clean -fdx -- data/sub` (or `-x` on any path under the link), and `git clean` run with the current directory inside the linked directory. Removing the `info/exclude` line, or the main checkout's ignore rule, is not detected either. `git stash -a` followed by `git stash pop` (or `apply`) in a worktree replaces the link with a private copy of the content (the main checkout's files stay); while the stash entry exists (before the pop, or after `apply`, which keeps it), it tracks the path and blocks linking that path in later worktrees until it is dropped. Link only directories whose sharing is the point, such as caches or local settings, and keep anything you cannot afford to lose out of them.
+A linked directory is the main checkout's directory. The rules above do not keep every git operation off linked content. What is checked, once, at `create`: that the main checkout ignores the path, and that no commit already in the history (all refs and all reflogs, see above) tracks the path or anything under it, tracks one of its parent directories as a file, or has a version of the root `.gitignore` or of a `.gitignore` in one of its parent directories that can re-include the path (a `!` pattern that matches it, which outranks the `info/exclude` line). Given that, and the `info/exclude` line, ordinary staging, commits, checkouts, resets, stashes and merges in the worktree, to commits that existed at `create`, leave the linked content alone. What is not checked: commits created later (in any worktree, or fetched) that track something under the path or a parent of it as a file, or whose `.gitignore` re-includes the path (e.g. adds `!data/`, or a whitelist with `!*/`), and a later checkout, reset, merge or stash to them; an untracked `.gitignore` with such a negation written into a worktree; `git add -f` of a path under the link (which tracks main's file; a later checkout or reset then writes through the link); and anything that acts on the content inside the link, which acts on the main checkout's copy and on every other worktree that links it. That includes editing or deleting files there, build tools writing into it, `git clean -fdx -- data/sub` (or `-x` on any path under the link), and `git clean` run with the current directory inside the linked directory. Removing the `info/exclude` line, or the main checkout's ignore rule, is not detected either. `git stash -a` followed by `git stash pop` (or `apply`) in a worktree replaces the link with a private copy of the content (the main checkout's files stay); while the stash entry exists (before the pop, or after `apply`, which keeps it), it tracks the path and blocks linking that path in later worktrees until it is dropped. Never move or rename a directory that contains a link (e.g. `git mv .suite .suite2`, or a plain move in Explorer, when `.suite/verified` is linked and `.suite` is tracked): the `info/exclude` line is anchored to the original path (`/.suite/verified`), so the junction at its new place is no longer ignored, and an `add -A`, commit and `checkout HEAD~1` afterwards delete the main checkout's `.suite/verified` content through it. Link only directories whose sharing is the point, such as caches or local settings, and keep anything you cannot afford to lose out of them.
 
 Known limits, not handled:
 
 - **Volume mount points** inside a worktree (a directory where another volume is mounted) are not detected as links: `remove` deletes through them like ordinary directories. Do not mount volumes inside a worktree.
+- **8.3 short names in history.** The history checks compare paths by their long names (any case). A commit whose tree spells the linked path or one of its parents with an 8.3 short-name alias (e.g. `NODE_M~1` for `node_modules`) is not recognised by them. Producing such a commit requires crafting it by hand (`git add` records the names as given).
+- **Concurrent readers of `info/exclude`.** The exclude file is replaced by writing a temporary file and renaming it over the old one. A git process that reads it at that very instant (in the main checkout or another worktree) may find it missing and read no exclude lines at all, so for that one command a link is ignored only if a .gitignore ignores it too. Avoid running git in other worktrees while `git-wt create` adds links.
 - **Stale-lock takeover** (the `.lock` files that serialise updates of `git-wt-meta.json`, `git-wt-ports.json` and `.git/info/exclude`, taken over after 60 seconds) has a narrow window when several processes find the same stale lock at once: two of them can end up in the critical section together. The worst case is a lost entry in the meta file (or in the ports file, so a port offset could be handed out twice) or a lost line in the exclude file; the files are always replaced atomically, so they are never left half-written.
 
 ## How Ports Work
