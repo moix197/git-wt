@@ -84,20 +84,49 @@ describe("inspectWorktree / unregisterWorktree (real git)", () => {
     expect(inspectWorktree(wt("a"), common).kind).toBe("foreign");
   });
 
-  it("unregister falls back to deleting only this entry's admin dir; other stale entries stay", () => {
+  it("unregister deletes only the admin dir matched to this path; other stale entries stay", () => {
     repo.git("worktree", "add", "-q", wt("a"), "-b", "a");
     repo.git("worktree", "add", "-q", wt("b"), "-b", "b");
     const adminA = findAdminDir(common, wt("a"))!;
     const adminB = findAdminDir(common, wt("b"))!;
     fs.rmSync(wt("a"), { recursive: true, force: true });
     fs.rmSync(wt("b"), { recursive: true, force: true });
-    // git no longer recognises entry a ("is not a working tree"): forces the admin-dir fallback
-    fs.writeFileSync(path.join(adminA, "gitdir"), "garbage");
-    expect(() => repo.git("worktree", "remove", "--force", wt("a"))).toThrow(/not a working tree/);
+    // a mismatched admin dir is refused and nothing is deleted
+    expect(() => unregisterWorktree(wt("a"), adminB, common)).toThrow(/not deleting/);
+    expect(fs.existsSync(adminB)).toBe(true);
     expect(() => unregisterWorktree(wt("a"), adminA, common)).not.toThrow();
     expect(fs.existsSync(adminA)).toBe(false);
     expect(fs.existsSync(adminB)).toBe(true);
     expect(repo.git("worktree", "list", "--porcelain")).toContain("--b");
+  });
+
+  it("findAdminDir tolerates CRLF, backslashes, trailing separators and case in the gitdir file", () => {
+    repo.git("worktree", "add", "-q", wt("a"), "-b", "a");
+    const admin = findAdminDir(common, wt("a"))!;
+    const gitdir = path.join(admin, "gitdir");
+    const dotGit = path.join(wt("a"), ".git");
+    for (const content of [
+      `${dotGit.replace(/\\/g, "/")}\r\n`,
+      `${dotGit.replace(/\//g, "\\")}\\\n`,
+      `${process.platform === "win32" ? dotGit.toUpperCase() : dotGit}/\n`,
+    ]) {
+      fs.writeFileSync(gitdir, content);
+      expect(findAdminDir(common, wt("a")), JSON.stringify(content)).toBe(admin);
+      expect(findAdminDir(common, `${wt("a")}${path.sep}`)).toBe(admin);
+    }
+  });
+
+  it("findAdminDir does not follow links: a path reaching a's directory through a junction is not a's entry", () => {
+    repo.git("worktree", "add", "-q", wt("a"), "-b", "a");
+    const parent = path.dirname(wt("a"));
+    const alias = path.join(repo.root, "alias");
+    fs.symlinkSync(parent, alias, "junction");
+    try {
+      expect(findAdminDir(common, path.join(alias, path.basename(wt("a"))))).toBeUndefined();
+      expect(findAdminDir(common, wt("a"))).toBeDefined();
+    } finally {
+      fs.unlinkSync(alias);
+    }
   });
 
   it("unregister refuses an admin dir outside <common>/worktrees and a worktree dir that still exists", () => {

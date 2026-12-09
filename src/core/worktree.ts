@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { exec, sleep } from "../platform/shell.js";
-import { linkAtOrAbove } from "../platform/fs.js";
+import { lexicalPath, linkAtOrAbove } from "../platform/fs.js";
 import { getCommonDir, samePath } from "./config.js";
 import { META_FILENAME } from "../constants.js";
 import { readJson, updateJson } from "./store.js";
@@ -116,6 +116,11 @@ export function isMerged(branch: string, base: string): boolean {
  * one whose `gitdir` file points at `<worktreePath>/.git`. Found by reading
  * the `gitdir` files, so it works when the worktree directory or its `.git`
  * file is gone. Only direct children of `<common>/worktrees` are considered.
+ *
+ * Paths are compared WITHOUT following links (lexicalPath): an entry whose
+ * path leads through a junction into another worktree's directory maps to its
+ * own admin dir, never to the other worktree's. 8.3 short names, case,
+ * separators, CRLF and trailing separators in the `gitdir` file do not matter.
  */
 export function findAdminDir(commonDir: string, worktreePath: string): string | undefined {
   const root = path.join(commonDir, "worktrees");
@@ -125,6 +130,7 @@ export function findAdminDir(commonDir: string, worktreePath: string): string | 
   } catch {
     return undefined;
   }
+  const want = lexicalPath(worktreePath);
   for (const id of ids) {
     if (!id.isDirectory()) continue;
     const admin = path.join(root, id.name);
@@ -136,7 +142,7 @@ export function findAdminDir(commonDir: string, worktreePath: string): string | 
     }
     // Relative with `worktree.useRelativePaths`: relative to the admin dir.
     const dotGit = gitdir ? path.resolve(admin, gitdir) : "";
-    if (dotGit && path.basename(dotGit) === ".git" && samePath(path.dirname(dotGit), worktreePath)) {
+    if (dotGit && path.basename(dotGit).toLowerCase() === ".git" && lexicalPath(path.dirname(dotGit)) === want) {
       return admin;
     }
   }
@@ -148,7 +154,8 @@ export function findAdminDir(commonDir: string, worktreePath: string): string | 
  *  - `missing`: nothing; only the registration is left
  *  - `ok`: this repository's worktree, registered for this entry
  *  - `no-git`: a directory without a usable `.git` of its own (e.g. a
- *    half-finished removal); its contents cannot be checked
+ *    half-finished removal); its contents cannot be checked. `ours` is set
+ *    when it still has a `.git` file pointing at this entry's admin dir.
  *  - `foreign`: it has a `.git` that belongs to another repository or another
  *    worktree; it must never be touched, not even with --force
  *
@@ -159,7 +166,7 @@ export function findAdminDir(commonDir: string, worktreePath: string): string | 
 export type WorktreeIdentity =
   | { kind: "missing"; adminDir?: string }
   | { kind: "ok"; adminDir: string }
-  | { kind: "no-git"; adminDir?: string; detail: string }
+  | { kind: "no-git"; adminDir?: string; detail: string; ours?: boolean }
   | { kind: "foreign"; adminDir?: string; detail: string };
 
 export function inspectWorktree(worktreePath: string, commonDir: string = getCommonDir()): WorktreeIdentity {
@@ -209,6 +216,7 @@ export function inspectWorktree(worktreePath: string, commonDir: string = getCom
       return {
         kind: "no-git",
         adminDir,
+        ours: true,
         detail: `git cannot read ${worktreePath} (its .git file is broken), so its changes cannot be checked`,
       };
     }
@@ -261,27 +269,59 @@ function execRaw(args: string[]): string {
 /**
  * Drop this worktree's registration and nothing else (unlike
  * `git worktree prune`, which drops every stale entry). Call only once the
- * directory is gone: `git worktree remove --force` is used while git still
- * recognises the entry; otherwise the entry's own admin dir is deleted, after
- * checking it is a direct child of `<common>/worktrees`.
+ * directory is gone. Deletes exactly one directory: the admin dir that
+ * findAdminDir matches to `worktreePath` by its unresolved path. git's own
+ * `worktree remove`/`unlock` are not used: they find the entry by REAL path,
+ * so through a junction they can pick another worktree's entry.
+ * `adminDir`, if given, must be that same dir (else nothing is deleted).
  */
 export function unregisterWorktree(worktreePath: string, adminDir: string | undefined, commonDir: string): void {
-  if (fs.existsSync(worktreePath)) {
+  if (fs.existsSync(worktreePath) || isLinkEntry(worktreePath)) {
     throw new Error(`${worktreePath} still exists; not unregistering it`);
   }
-  try {
-    exec("git", ["worktree", "remove", "--force", worktreePath]);
-    return;
-  } catch {
-    // git no longer recognises it: fall through
+  const admin = findAdminDir(commonDir, worktreePath);
+  if (adminDir !== undefined && (!admin || !samePath(admin, adminDir))) {
+    throw new Error(`${adminDir} is not the admin dir registered for ${worktreePath}; not deleting it`);
   }
-  const admin = adminDir ?? findAdminDir(commonDir, worktreePath);
-  if (!admin || !fs.existsSync(admin)) return;
+  if (!admin) return;
   const worktreesDir = path.join(commonDir, "worktrees");
-  if (!samePath(path.dirname(admin), worktreesDir) || fs.lstatSync(admin).isSymbolicLink()) {
+  if (fs.lstatSync(admin).isSymbolicLink() || !samePath(path.dirname(admin), worktreesDir)) {
     throw new Error(`${admin} is not a worktree admin dir inside ${worktreesDir}; not deleting it`);
   }
-  fs.rmSync(admin, { recursive: true, force: true });
+  fs.rmSync(admin, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    fs.rmdirSync(worktreesDir); // like git: drop `<common>/worktrees` once empty
+  } catch {
+    // not empty
+  }
+}
+
+function isLinkEntry(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Marker written into a worktree's admin dir by `remove` once every safety
+ * check has passed, just before it starts deleting. It goes away with the
+ * registration on success; while it exists, a re-run may finish deleting a
+ * directory that no longer looks like a worktree (no `.git`, files missing).
+ */
+export const REMOVE_MARKER = "gitwt-removing";
+
+export function hasRemoveMarker(adminDir: string | undefined): boolean {
+  return !!adminDir && fs.existsSync(path.join(adminDir, REMOVE_MARKER));
+}
+
+export function writeRemoveMarker(adminDir: string, commonDir: string, worktreePath: string): void {
+  const worktreesDir = path.join(commonDir, "worktrees");
+  if (fs.lstatSync(adminDir).isSymbolicLink() || !samePath(path.dirname(adminDir), worktreesDir)) {
+    throw new Error(`${adminDir} is not a worktree admin dir inside ${worktreesDir}`);
+  }
+  fs.writeFileSync(path.join(adminDir, REMOVE_MARKER), `${worktreePath}\n`, "utf-8");
 }
 
 // --- Metadata store (lives in main worktree's .git/) ---

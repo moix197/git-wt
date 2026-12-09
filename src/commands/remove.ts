@@ -11,12 +11,16 @@ import {
   getDirtyEntries,
   inspectWorktree,
   foreignMessage,
+  findAdminDir,
+  hasRemoveMarker,
+  writeRemoveMarker,
+  type WorktreeIdentity,
 } from "../core/worktree.js";
 import { deallocatePort } from "../core/ports.js";
-import { loadConfig, getRepoRoot, getCommonDir, isPathInside, samePath } from "../core/config.js";
+import { loadConfig, getRepoRoot, getCommonDir, isPathInside } from "../core/config.js";
 import { detectEnvironment } from "../core/detect.js";
 import { runHooks } from "../core/hooks.js";
-import { safeRemoveDir } from "../platform/fs.js";
+import { isLinkPath, lexicalPath, linkedAncestor, safeRemoveDir } from "../platform/fs.js";
 import { exec } from "../platform/shell.js";
 import type { WorktreeInfo } from "../types.js";
 import * as readline from "node:readline";
@@ -53,9 +57,13 @@ export function protectedTargetReason(index: number, wtPath: string, commonDir: 
   return null;
 }
 
-/** Other registered worktrees whose path lies inside `wt` (e.g. a `.worktrees/` layout inside it). */
+/**
+ * Other registered worktrees that deleting `wt` would delete: those whose real
+ * path lies inside it (a `.worktrees/` layout) or IS it (two entries reaching
+ * one directory, e.g. through a junction).
+ */
 export function nestedWorktrees(worktrees: WorktreeInfo[], wt: WorktreeInfo): WorktreeInfo[] {
-  return worktrees.filter((w) => w !== wt && !samePath(w.path, wt.path) && isPathInside(w.path, wt.path));
+  return worktrees.filter((w) => w !== wt && isPathInside(w.path, wt.path));
 }
 
 function fail(lines: string[]): never {
@@ -88,26 +96,69 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
     ]);
   }
 
+  // Never overridable: a path reached through a link names some other
+  // directory than it appears to (possibly another worktree's).
+  const via = linkedAncestor(wt.path);
+  if (via) {
+    fail([
+      `Error: refusing to remove '${branch}' at ${wt.path}: it is reached through the link ${via},`,
+      `so it may lead into another worktree or outside this repository. Nothing was removed.`,
+      `--force does not override this. Check where it leads, delete it by hand if it is really this`,
+      `worktree's, then run 'git worktree prune'.`,
+    ]);
+  }
+
+  // The registered path itself is a link: the only thing removed is that one
+  // link (never what it points at) and this entry's registration.
+  const pathIsLink = isLinkPath(wt.path);
+  const adminDir = findAdminDir(commonDir, wt.path);
+
   // Never overridable either: a directory at the path that is not this
   // worktree (another repository, another worktree), or one holding other
   // registered worktrees.
-  const identity = inspectWorktree(wt.path, commonDir);
-  if (identity.kind === "foreign") {
-    fail([foreignMessage(branch, wt.path, identity.detail)]);
+  let identity: WorktreeIdentity = { kind: "missing", adminDir };
+  if (!pathIsLink) {
+    identity = inspectWorktree(wt.path, commonDir);
+    if (identity.kind === "foreign") {
+      fail([foreignMessage(branch, wt.path, identity.detail)]);
+    }
   }
   const nested = nestedWorktrees(worktrees, wt);
   if (nested.length > 0) {
     fail([
-      `Error: refusing to remove '${branch}' at ${wt.path}: it contains other registered worktrees:`,
+      `Error: refusing to remove '${branch}' at ${wt.path}: other registered worktrees are inside it or are the same directory:`,
       ...nested.map((n) => `  - ${n.path}${n.branch ? ` (${n.branch})` : ""}`),
       `Removing it would delete them and their uncommitted work. Remove or move them first.`,
       `--force does not override this.`,
     ]);
   }
 
+  const resumeCmd = `git-wt remove ${branch} --force${opts.deleteBranch ? " --delete-branch" : ""}`;
+  // An earlier `remove` of THIS entry passed its checks and was interrupted.
+  const resuming = !pathIsLink && identity.kind !== "missing" && hasRemoveMarker(adminDir);
+
+  // A directory with no .git at all may be anything (a clone's leftovers, an
+  // unrelated directory created at that path): it is only ever deleted to
+  // finish this entry's own interrupted removal.
+  if (identity.kind === "no-git" && !identity.ours && !resuming) {
+    fail([
+      `Error: ${wt.path} is not recognisably this worktree of '${branch}' (${identity.detail}),`,
+      `and no interrupted 'git-wt remove' of it is recorded. It was left alone. --force does not override this.`,
+      `If it is a leftover of this worktree, delete it by hand. Otherwise move it elsewhere.`,
+      `Then drop the stale registration with 'git worktree prune'.`,
+    ]);
+  }
+  if (resuming && !opts.force) {
+    fail([
+      `A previous 'git-wt remove ${branch}' was interrupted after its safety checks had passed;`,
+      `part of ${wt.path} may already be deleted. Nothing was removed now. To finish it, run:`,
+      `  ${resumeCmd}`,
+    ]);
+  }
+
   const repoRoot = getRepoRoot();
   const config = loadConfig(repoRoot);
-  const exists = identity.kind !== "missing";
+  const exists = pathIsLink || identity.kind !== "missing";
 
   // Safety checks (bypassed only by --force)
   if (!opts.force) {
@@ -161,9 +212,10 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
     }
   }
 
-  // Run preRemove hooks BEFORE any destructive action.
-  // The worktree still exists at this point so hooks can reach files in it.
-  if (config.preRemove.length > 0 && exists) {
+  // Run preRemove hooks BEFORE any destructive action, only in a directory
+  // that is verifiably this worktree (not through a link, not on a resume:
+  // they ran the first time).
+  if (config.preRemove.length > 0 && identity.kind === "ok" && !resuming) {
     const env = detectEnvironment(repoRoot);
     const hookContext = {
       packageManager: env.packageManager,
@@ -181,47 +233,55 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
     }
   }
 
-  // Only reached with --force for a locked worktree; git will not drop a locked registration.
-  if (wt.locked !== undefined) {
+  if (pathIsLink) {
+    console.log(`${wt.path} is a link: unlinking it (its target is left alone)...`);
     try {
-      exec("git", ["worktree", "unlock", wt.path]);
-    } catch {
-      // verified below
+      fs.unlinkSync(wt.path);
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      fail([`Error: could not unlink ${wt.path}: ${e.code ? `${e.code}: ` : ""}${e.message}`, `Nothing else was removed.`]);
     }
-  }
-
-  console.log("Removing node_modules, then unlinking symlinks/junctions...");
-  try {
-    safeRemoveDir(wt.path);
-  } catch (err) {
-    const e = err as NodeJS.ErrnoException;
-    fail([
-      `Error: could not finish deleting ${wt.path}`,
-      `  ${e.code ? `${e.code}: ` : ""}${e.message}`,
-      `Part of the worktree may already be deleted. Linked directories (junctions/symlinks) are only`,
-      `ever unlinked, never followed, so their targets are untouched.`,
-      `Close whatever is using the directory (editor, terminal, dev server) and re-run:`,
-      `  git-wt remove ${branch} --force`,
-      `Re-running is safe: the safety checks already passed before anything was deleted.`,
-    ]);
+  } else if (exists) {
+    // From here on a re-run may resume: record that the checks passed.
+    try {
+      if (!adminDir) throw new Error("no admin dir is registered for it");
+      writeRemoveMarker(adminDir, commonDir, wt.path);
+    } catch (err) {
+      fail([`Error: could not record the removal of '${branch}' (${(err as Error).message}). Nothing was removed.`]);
+    }
+    console.log("Removing node_modules, then unlinking symlinks/junctions...");
+    try {
+      safeRemoveDir(wt.path);
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      fail([
+        `Error: could not finish deleting ${wt.path}`,
+        `  ${e.code ? `${e.code}: ` : ""}${e.message}`,
+        `Part of the worktree may already be deleted. Linked directories (junctions/symlinks) are only`,
+        `ever unlinked, never followed, so their targets are untouched.`,
+        `Close whatever is using the directory (editor, terminal, dev server) and re-run:`,
+        `  ${resumeCmd}`,
+        `Re-running is safe: the safety checks already passed before anything was deleted.`,
+      ]);
+    }
   }
 
   console.log("Cleaning up git worktree...");
   try {
-    unregisterWorktree(wt.path, identity.adminDir, commonDir);
+    unregisterWorktree(wt.path, adminDir, commonDir);
   } catch {
     // verified below
   }
 
   // Report success only if both the directory and the registration are gone.
-  const dirLeft = fs.existsSync(wt.path);
-  const regLeft = listWorktrees().some((w) => samePath(w.path, wt.path));
+  const dirLeft = fs.existsSync(wt.path) || isLinkPath(wt.path);
+  const regLeft = listWorktrees().some((w) => lexicalPath(w.path) === lexicalPath(wt.path));
   if (dirLeft || regLeft) {
     fail([
       `Error: worktree '${branch}' was not fully removed:` +
         (dirLeft ? `\n  - directory still exists: ${wt.path}` : "") +
-        (regLeft ? `\n  - git still lists it (see 'git worktree list'; is it locked?)` : ""),
-      `Re-running 'git-wt remove ${branch} --force' is safe.`,
+        (regLeft ? `\n  - git still lists it (see 'git worktree list')` : ""),
+      `Re-running '${resumeCmd}' is safe.`,
     ]);
   }
 

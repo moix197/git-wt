@@ -131,19 +131,18 @@ describe("remove/merge never touch a directory that is not this worktree", () =>
     expect(fs.existsSync(path.join(wt, ".git", "HEAD"))).toBe(true);
   });
 
-  it("a directory with no .git (partial removal) needs --force, then is removed with its registration", () => {
+  it("a directory with no .git and no removal marker is refused, --force included", () => {
     const { main, create, wtPath, registered } = setup("nogit", { files: [] });
     expect(create("feat").code).toBe(0);
     const wt = wtPath("feat");
     fs.rmSync(path.join(wt, ".git"));
-    const r = run(main, "remove", "feat", "--yes");
-    expect(r.code).not.toBe(0);
-    expect(r.out).toMatch(/--force/);
+    for (const flags of [["--yes"], ["--force"]]) {
+      const r = run(main, "remove", "feat", ...flags);
+      expect(r.code).not.toBe(0);
+      expect(r.out).toMatch(/--force does not override/);
+    }
     expect(fs.existsSync(path.join(wt, "README.md"))).toBe(true);
-    const f = run(main, "remove", "feat", "--force");
-    expect(f.code, f.out).toBe(0);
-    expect(fs.existsSync(wt)).toBe(false);
-    expect(registered()).not.toContain("repo--feat");
+    expect(registered()).toContain("repo--feat");
   });
 
   it("a missing directory: only this registration is dropped, other stale ones stay", () => {
@@ -283,6 +282,93 @@ describe("shared JSON stores under parallel sessions", () => {
   }, 120_000);
 });
 
+/** Unlink a junction created by a test before the temp root is deleted. */
+function unlinkLater(p: string) {
+  cleanups.unshift(p);
+}
+
+function shortPath(p: string): string {
+  return execFileSync(
+    "powershell",
+    ["-NoProfile", "-Command", "(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:GWT_P).ShortPath"],
+    { encoding: "utf-8", env: { ...process.env, GWT_P: p } },
+  ).trim();
+}
+
+describe("remove never deletes another worktree's directory through a link", () => {
+  function linkSetup(name: string) {
+    const s = setup(name, { files: [{ pattern: ".env", strategy: "copy" }] }, { ".gitignore": ".env\n" });
+    fs.writeFileSync(path.join(s.main, ".env"), "SECRET=b\n");
+    expect(s.create("b").code).toBe(0);
+    return s;
+  }
+
+  it("an entry whose path leads into b's directory through a junction ancestor is refused (--force included)", () => {
+    const { root, main, wtPath, registered } = linkSetup("anc");
+    const e = path.join(root, "E");
+    git(main, "worktree", "add", "-q", path.join(e, "repo--b"), "-b", "c");
+    fs.rmSync(e, { recursive: true, force: true });
+    fs.symlinkSync(root, e, "junction");
+    unlinkLater(e);
+    for (const flags of [["--yes"], ["--force"]]) {
+      const r = run(main, "remove", "c", ...flags);
+      expect(r.code, r.out).not.toBe(0);
+      expect(r.out).not.toMatch(/removed successfully/);
+      expect(read(path.join(wtPath("b"), ".env"))).toBe("SECRET=b\n");
+      expect(fs.existsSync(path.join(wtPath("b"), ".git"))).toBe(true);
+    }
+    expect(registered()).toContain("repo--b");
+    expect(git(wtPath("b"), "status", "--porcelain")).toBe("");
+  });
+
+  it("a registered path that is itself a junction to b is refused; b and its admin dir stay", () => {
+    const { main, create, wtPath, registered } = linkSetup("self");
+    expect(create("c").code).toBe(0);
+    fs.rmSync(wtPath("c"), { recursive: true, force: true });
+    fs.symlinkSync(wtPath("b"), wtPath("c"), "junction");
+    unlinkLater(wtPath("c"));
+    const r = run(main, "remove", "c", "--force");
+    expect(r.code, r.out).not.toBe(0);
+    expect(read(path.join(wtPath("b"), ".env"))).toBe("SECRET=b\n");
+    expect(registered()).toContain("repo--b");
+    expect(git(wtPath("b"), "rev-parse", "--abbrev-ref", "HEAD")).toBe("b");
+  });
+
+  it("a registered path that is a junction to an unrelated dir: only the link and this registration go", () => {
+    const { root, main, create, wtPath, registered } = linkSetup("selfx");
+    expect(create("c").code).toBe(0);
+    const elsewhere = path.join(root, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    fs.writeFileSync(path.join(elsewhere, "precious.txt"), "keep");
+    fs.rmSync(wtPath("c"), { recursive: true, force: true });
+    fs.symlinkSync(elsewhere, wtPath("c"), "junction");
+    unlinkLater(wtPath("c"));
+    const r = run(main, "remove", "c", "--yes");
+    expect(r.code, r.out).toBe(0);
+    expect(fs.existsSync(wtPath("c"))).toBe(false);
+    expect(read(path.join(elsewhere, "precious.txt"))).toBe("keep");
+    expect(registered()).not.toContain("repo--c");
+    expect(registered()).toContain("repo--b");
+    expect(read(path.join(wtPath("b"), ".env"))).toBe("SECRET=b\n");
+  });
+
+  it.runIf(process.platform === "win32")("a worktree registered under its 8.3 short path is still recognised and removed", () => {
+    const { root, main, registered } = setup("short83", { files: [] });
+    const short = shortPath(root);
+    if (short.toLowerCase() === root.toLowerCase()) return; // 8.3 names disabled on this volume
+    // git realpaths the path on `worktree add`; a registration in 8.3 form (older git,
+    // `worktree repair`, hand edits) is simulated by rewriting the admin gitdir file.
+    git(main, "worktree", "add", "-q", path.join(root, "repo--s"), "-b", "s");
+    const shortWt = path.join(short, "repo--s");
+    fs.writeFileSync(path.join(main, ".git", "worktrees", "repo--s", "gitdir"), `${shortWt.replace(/\\/g, "/")}/.git\r\n`);
+    expect(registered()).toContain(shortWt.replace(/\\/g, "/"));
+    const r = run(main, "remove", "s", "--yes");
+    expect(r.code, r.out).toBe(0);
+    expect(fs.existsSync(path.join(root, "repo--s"))).toBe(false);
+    expect(registered()).not.toContain("repo--s");
+  });
+});
+
 describe("file rules never touch the worktree's .git", () => {
   for (const strategy of ["symlink", "copy"]) {
     it(`a '.*' ${strategy} rule leaves .git alone; commits in the worktree do not move main`, () => {
@@ -301,4 +387,65 @@ describe("file rules never touch the worktree's .git", () => {
       expect(git(wt, "rev-parse", "--abbrev-ref", "HEAD")).toBe("feat");
     });
   }
+});
+
+describe("remove --force only resumes its own interrupted removal", () => {
+  const MARKER = "gitwt-removing";
+  const adminOf = (main: string, name: string) => path.join(main, ".git", "worktrees", name);
+
+  it("an unrelated directory at a stale path survives remove --force", () => {
+    const { main, create, wtPath } = setup("prec", { files: [] });
+    expect(create("feat").code).toBe(0);
+    const wt = wtPath("feat");
+    fs.rmSync(wt, { recursive: true, force: true });
+    fs.mkdirSync(wt);
+    fs.writeFileSync(path.join(wt, "precious.txt"), "keep");
+    for (const flags of [["--yes"], ["--force"]]) {
+      const r = run(main, "remove", "feat", ...flags);
+      expect(r.code, r.out).not.toBe(0);
+      expect(r.out).toMatch(/not recognisably/i);
+      expect(r.out).toMatch(/git worktree prune/);
+    }
+    expect(read(path.join(wt, "precious.txt"))).toBe("keep");
+  });
+
+  it("a .git-less directory WITH this entry's marker is finished by --force; --yes names that command", () => {
+    const { main, create, wtPath, registered } = setup("resume", { files: [] });
+    expect(create("feat").code).toBe(0);
+    const wt = wtPath("feat");
+    fs.rmSync(path.join(wt, ".git"));
+    fs.writeFileSync(path.join(adminOf(main, "repo--feat"), MARKER), wt);
+    const y = run(main, "remove", "feat", "--yes");
+    expect(y.code).not.toBe(0);
+    expect(y.out).toContain("git-wt remove feat --force");
+    expect(fs.existsSync(path.join(wt, "README.md"))).toBe(true);
+    const f = run(main, "remove", "feat", "--force");
+    expect(f.code, f.out).toBe(0);
+    expect(fs.existsSync(wt)).toBe(false);
+    expect(registered()).not.toContain("repo--feat");
+  });
+
+  it("an interrupted removal that left .git in place resumes via the marker, not 'dirty'", () => {
+    const { main, create, wtPath, registered } = setup("resume2", { files: [] }, { "a.txt": "a", "b.txt": "b" });
+    expect(create("feat").code).toBe(0);
+    const wt = wtPath("feat");
+    fs.rmSync(path.join(wt, "a.txt"));
+    fs.writeFileSync(path.join(adminOf(main, "repo--feat"), MARKER), wt);
+    const y = run(main, "remove", "feat", "--yes");
+    expect(y.code).not.toBe(0);
+    expect(y.out).toMatch(/interrupted/i);
+    expect(y.out).toContain("git-wt remove feat --force");
+    const f = run(main, "remove", "feat", "--force");
+    expect(f.code, f.out).toBe(0);
+    expect(fs.existsSync(wt)).toBe(false);
+    expect(registered()).not.toContain("repo--feat");
+  });
+
+  it("a successful remove leaves no marker behind and a refused one writes none", () => {
+    const { main, create, wtPath } = setup("nomark", { files: [] });
+    expect(create("feat").code).toBe(0);
+    fs.writeFileSync(path.join(wtPath("feat"), "dirty.txt"), "x");
+    expect(run(main, "remove", "feat", "--yes").code).not.toBe(0);
+    expect(fs.existsSync(path.join(adminOf(main, "repo--feat"), MARKER))).toBe(false);
+  });
 });
