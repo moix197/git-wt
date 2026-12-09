@@ -323,6 +323,57 @@ describe("git-wt CLI (non-interactive, real fs/git)", () => {
     expect(r.code, r.out).toBe(0);
     expect(fs.readFileSync(path.join(outside, "keep.txt"), "utf-8")).toBe("keep");
   });
+
+  describe("refuses to run with a redirected git environment (e.g. from inside a git hook)", () => {
+    const REDIRECTING = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"];
+    const runEnv = (cwd: string, set: Record<string, string>, ...args: string[]) => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const k of Object.keys(env)) if (REDIRECTING.includes(k.toUpperCase())) delete env[k];
+      const r = spawnSync("node", [CLI, ...args], { cwd, env: { ...env, ...set }, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
+      return { code: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
+    };
+    const noWorktree = () => {
+      expect(fs.existsSync(wt)).toBe(false);
+      expect(repo.git("worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(1);
+      expect(repo.git("branch", "--list", "feat")).toBe("");
+    };
+
+    it("GIT_INDEX_FILE pointing at main's index: create exits non-zero, names it, main's index bytes unchanged", () => {
+      const index = path.join(main, ".git", "index");
+      const before = fs.readFileSync(index);
+      const r = runEnv(main, { GIT_INDEX_FILE: index }, "create", "feat", "--from", base, "--local");
+      expect(r.code, r.out).not.toBe(0);
+      expect(r.out).toContain("GIT_INDEX_FILE");
+      expect(r.out).toMatch(/redirected git environment/);
+      expect(fs.readFileSync(index).equals(before)).toBe(true);
+      noWorktree();
+    });
+
+    it("GIT_DIR set with cwd in a subdirectory: create exits non-zero, names it, nothing created", () => {
+      createFileStructure(main, { "sub/x.txt": "x" });
+      repo.git("add", "sub");
+      repo.git("commit", "-qm", "sub");
+      const index = path.join(main, ".git", "index");
+      const before = fs.readFileSync(index);
+      const r = runEnv(path.join(main, "sub"), { GIT_DIR: path.join(main, ".git") }, "create", "feat", "--from", base, "--local");
+      expect(r.code, r.out).not.toBe(0);
+      expect(r.out).toContain("GIT_DIR");
+      expect(fs.readFileSync(index).equals(before)).toBe(true);
+      noWorktree();
+      expect(fs.existsSync(path.join(main, "sub", ".git-wt.json"))).toBe(false);
+    });
+
+    it("--help and --version still work with them set", () => {
+      const set = { GIT_DIR: path.join(main, ".git"), GIT_INDEX_FILE: path.join(main, ".git", "index") };
+      const h = runEnv(main, set, "--help");
+      expect(h.code, h.out).toBe(0);
+      expect(h.out).toContain("Usage: git-wt");
+      const v = runEnv(main, set, "--version");
+      expect(v.code, v.out).toBe(0);
+      const ch = runEnv(main, set, "create", "--help");
+      expect(ch.code, ch.out).toBe(0);
+    });
+  });
 });
 
 describe("git-wt CLI data-loss regressions (real fs/git)", () => {
