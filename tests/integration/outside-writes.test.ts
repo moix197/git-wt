@@ -480,6 +480,53 @@ describe("file rules never replace a path that is tracked in the worktree", () =
   });
 });
 
+describe("remove refuses worktrees with initialised submodules unless --force", () => {
+  function subSetup(name: string) {
+    const s = setup(name, { files: [] });
+    const src = path.join(s.root, "subsrc");
+    fs.mkdirSync(src);
+    git(src, "init", "-q");
+    fs.writeFileSync(path.join(src, "s.txt"), "s");
+    git(src, "add", "s.txt");
+    git(src, "-c", "user.email=t@t.com", "-c", "user.name=t", "commit", "-qm", "s");
+    git(s.main, "-c", "protocol.file.allow=always", "submodule", "add", "-q", src, "sub");
+    git(s.main, "commit", "-qm", "add sub");
+    expect(s.create("feat").code).toBe(0);
+    const wt = s.wtPath("feat");
+    git(wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q");
+    const sub = path.join(wt, "sub");
+    fs.writeFileSync(path.join(sub, "new.txt"), "n");
+    git(sub, "add", "new.txt");
+    git(sub, "-c", "user.email=t@t.com", "-c", "user.name=t", "commit", "-qm", "sub work");
+    const subCommit = git(sub, "rev-parse", "HEAD");
+    git(wt, "add", "sub");
+    git(wt, "commit", "-qm", "bump sub");
+    git(s.main, "merge", "--ff-only", "-q", "feat");
+    return { ...s, wt, sub, subCommit };
+  }
+
+  it("refuses without --force, names the submodule and says to push; the submodule commit survives", () => {
+    const { main, wt, sub, subCommit, registered } = subSetup("subm");
+    const r = run(main, "remove", "feat", "--yes");
+    expect(r.code, r.out).not.toBe(0);
+    expect(r.out).toMatch(/submodule/i);
+    expect(r.out).toContain("sub");
+    expect(r.out).toMatch(/push/i);
+    expect(r.out).not.toMatch(/removed successfully/);
+    expect(fs.existsSync(wt)).toBe(true);
+    expect(registered()).toContain("repo--feat");
+    expect(() => git(sub, "cat-file", "-e", subCommit)).not.toThrow();
+  });
+
+  it("--force removes it", () => {
+    const { main, wt, registered } = subSetup("submf");
+    const r = run(main, "remove", "feat", "--force");
+    expect(r.code, r.out).toBe(0);
+    expect(fs.existsSync(wt)).toBe(false);
+    expect(registered()).not.toContain("repo--feat");
+  });
+});
+
 describe("file rules never touch the worktree's .git", () => {
   for (const strategy of ["symlink", "copy"]) {
     it(`a '.*' ${strategy} rule leaves .git alone; commits in the worktree do not move main`, () => {

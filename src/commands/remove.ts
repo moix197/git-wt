@@ -66,6 +66,35 @@ export function nestedWorktrees(worktrees: WorktreeInfo[], wt: WorktreeInfo): Wo
   return worktrees.filter((w) => w !== wt && isPathInside(w.path, wt.path));
 }
 
+/**
+ * Initialised submodules of a worktree: entries of its admin dir's `modules`
+ * (where git keeps a worktree's submodule git dirs) and, when git can read
+ * the worktree, gitlinks whose directory has a `.git`.
+ */
+export function initialisedSubmodules(wtPath: string, adminDir: string | undefined, identityOk: boolean): string[] {
+  const found = new Set<string>();
+  if (adminDir) {
+    try {
+      for (const e of fs.readdirSync(path.join(adminDir, "modules"))) found.add(e);
+    } catch {
+      // no modules dir
+    }
+  }
+  if (identityOk) {
+    let staged = "";
+    try {
+      staged = exec("git", ["-C", wtPath, "ls-files", "-s", "-z"]);
+    } catch {
+      // cannot list: the dirty check reports git failures
+    }
+    for (const entry of staged.split("\0")) {
+      const m = /^160000 [0-9a-f]+ \d+\t(.+)$/.exec(entry);
+      if (m && fs.existsSync(path.join(wtPath, m[1], ".git"))) found.add(m[1]);
+    }
+  }
+  return [...found];
+}
+
 function fail(lines: string[]): never {
   for (const l of lines) console.error(l);
   process.exit(1);
@@ -171,7 +200,21 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
     if (identity.kind === "no-git") {
       // git cannot describe it (and `git -C` would describe a parent repo instead).
       problems.push(identity.detail);
-    } else if (identity.kind === "ok") {
+    }
+
+    // A worktree's submodule git dirs live in its registration
+    // (`.git/worktrees/<id>/modules/<name>`), which removal deletes.
+    const submodules = initialisedSubmodules(wt.path, adminDir, identity.kind === "ok");
+    if (submodules.length > 0) {
+      problems.push(
+        `worktree has initialised submodules (${submodules.join(", ")}). Their local git data lives in this\n` +
+          `    worktree's registration${adminDir ? ` (${path.join(adminDir, "modules")})` : ""} and is deleted with it,\n` +
+          `    so any submodule commits not pushed to the submodule's remote would be lost.\n` +
+          `    Push them first (e.g. 'git -C <submodule> push'), then use --force`,
+      );
+    }
+
+    if (identity.kind === "ok") {
       let dirty: string[] = [];
       try {
         dirty = getDirtyEntries(wt.path);
