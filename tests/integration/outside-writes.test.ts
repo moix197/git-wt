@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterEach } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -37,9 +37,7 @@ const isLink = (p: string) => {
   }
 };
 
-beforeAll(() => {
-  execFileSync("npx", ["tsup"], { cwd: path.resolve(__dirname, "../.."), stdio: "pipe", shell: true });
-}, 120_000);
+// dist/index.cjs is built once by tests/helpers/build-cli.ts (vitest globalSetup).
 
 const cleanups: string[] = [];
 afterEach(() => {

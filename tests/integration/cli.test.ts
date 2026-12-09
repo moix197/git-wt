@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -19,9 +19,7 @@ function run(cwd: string, ...args: string[]) {
   return { code: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
 }
 
-beforeAll(() => {
-  execFileSync("npx", ["tsup"], { cwd: path.resolve(__dirname, "../.."), stdio: "pipe", shell: true });
-}, 120_000);
+// dist/index.cjs is built once by tests/helpers/build-cli.ts (vitest globalSetup).
 
 describe("git-wt CLI (non-interactive, real fs/git)", () => {
   let repo: MockGitRepo;
