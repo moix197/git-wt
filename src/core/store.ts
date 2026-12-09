@@ -67,14 +67,16 @@ export function withLock<R>(file: string, fn: () => R): R {
     try {
       fd = fs.openSync(lock, "wx");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      // Held. On Windows a lock whose deletion is still pending gives EPERM/EACCES.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST" && code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") throw err;
       try {
         if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) {
           fs.unlinkSync(lock); // left behind by a killed process
           continue;
         }
       } catch {
-        continue; // released meanwhile
+        // released meanwhile, or being deleted: wait and retry
       }
       if (Date.now() > deadline) {
         throw new Error(`Timed out waiting for ${lock}. If no other git-wt is running, delete it.`);
