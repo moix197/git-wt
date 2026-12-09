@@ -7,5 +7,5 @@ import path from "node:path";
  * another file was building or running the CLI.
  */
 export default function setup(): void {
-  execFileSync("npx", ["tsup"], { cwd: path.resolve(__dirname, "../.."), stdio: "pipe", shell: true });
+  execFileSync("pnpm", ["exec", "tsup"], { cwd: path.resolve(__dirname, "../.."), stdio: "pipe", shell: true });
 }

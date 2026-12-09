@@ -6,6 +6,8 @@ Cross-platform Git worktree manager for monorepos. Handles `.env` files, port al
 
 ```bash
 npm install -g @cl_moises/git-wt
+# or
+pnpm add -g @cl_moises/git-wt
 ```
 
 The package is `@cl_moises/git-wt`; the installed binary is `git-wt`.

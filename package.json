@@ -27,5 +27,15 @@
     "tsup": "^8.4.0",
     "typescript": "^5.8.3",
     "vitest": "^3.1.1"
-  }
+  },
+  "packageManager": "pnpm@11.5.2",
+  "files": [
+    "dist",
+    "src",
+    "tests",
+    "tsconfig.json",
+    "tsup.config.ts",
+    "vitest.config.ts",
+    ".claude/settings.local.json"
+  ]
 }
