@@ -24,4 +24,9 @@ program.addCommand(mergeCommand);
 program.addCommand(installHooksCommand);
 program.addCommand(uninstallHooksCommand);
 
-program.parse();
+program.parseAsync().catch((err: unknown) => {
+  // Expected failures (UserError) and unexpected ones alike: a message, never a stack trace.
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(msg.startsWith("Error") ? msg : `Error: ${msg}`);
+  process.exit(1);
+});
