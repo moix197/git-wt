@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { exec } from "../platform/shell.js";
+import { canonicalPath, samePath, isPathInside } from "../platform/fs.js";
 import { CONFIG_FILENAME, DEFAULT_CONFIG } from "../constants.js";
 import type { GitWtConfig, PortsConfig } from "../types.js";
 
@@ -17,6 +18,8 @@ export function getCommonDir(cwd?: string): string {
     exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd }),
   );
 }
+
+export { canonicalPath, samePath, isPathInside };
 
 /** An error whose message is meant for the user as-is (no stack trace). */
 export class UserError extends Error {}
@@ -70,28 +73,6 @@ export function getRepoRoot(cwd?: string): string {
     `Cannot locate the main checkout from here: the git directory (${commonDir}) is not inside it ` +
       `(separate git dir?). Run git-wt from the main checkout.`,
   );
-}
-
-/** Canonical form of a path for comparison: real path (8.3 names and links resolved), case-folded on Windows. */
-export function canonicalPath(p: string): string {
-  let r = path.resolve(p);
-  try {
-    r = fs.realpathSync.native(r);
-  } catch {
-    // does not exist (yet): compare the resolved path
-  }
-  return process.platform === "win32" ? r.toLowerCase() : r;
-}
-
-export function samePath(a: string, b: string): boolean {
-  return canonicalPath(a) === canonicalPath(b);
-}
-
-/** True if `p` is `root` or inside it (canonical comparison). */
-export function isPathInside(p: string, root: string): boolean {
-  const c = canonicalPath(p);
-  const r = canonicalPath(root);
-  return c === r || c.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
 }
 
 export function loadConfig(repoRoot?: string): GitWtConfig {

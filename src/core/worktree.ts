@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { exec, sleep } from "../platform/shell.js";
+import { linkAtOrAbove } from "../platform/fs.js";
 import { getCommonDir, samePath } from "./config.js";
 import { META_FILENAME } from "../constants.js";
 import { readJson, updateJson } from "./store.js";
@@ -131,22 +132,6 @@ export function verifyWorktreeRoot(worktreePath: string): string | null {
   );
 }
 
-/** True if `rel` (relative to root) is a link or lies under a link inside root. */
-function isUnderLink(root: string, rel: string): boolean {
-  let cur = root;
-  for (const part of rel.split("/").filter(Boolean)) {
-    cur = path.join(cur, part);
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(cur);
-    } catch {
-      return false; // does not exist (deleted): deeper components cannot exist either
-    }
-    if (st.isSymbolicLink()) return true;
-  }
-  return false;
-}
-
 /**
  * Uncommitted changes in a worktree, including untracked files, as
  * `XY path` (`XY orig -> path` for renames). Content that lies under a
@@ -166,7 +151,8 @@ export function getDirtyEntries(worktreePath: string): string[] {
     const file = t.slice(3);
     let orig: string | undefined;
     if (/[RC]/.test(xy)) orig = tokens[++i];
-    const owned = isUnderLink(worktreePath, file) && (orig === undefined || isUnderLink(worktreePath, orig));
+    const underLink = (rel: string) => linkAtOrAbove(worktreePath, rel) !== null;
+    const owned = underLink(file) && (orig === undefined || underLink(orig));
     if (owned) continue;
     entries.push(orig !== undefined ? `${xy} ${orig} -> ${file}` : `${xy} ${file}`);
   }

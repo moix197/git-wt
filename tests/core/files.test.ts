@@ -58,8 +58,13 @@ describe("core/files", () => {
       expect(isPathSafe(path.join(ctx.root, "src", "file.ts"), ctx.root)).toBe(true);
     });
 
-    it("accepts the repo root itself", () => {
-      expect(isPathSafe(ctx.root, ctx.root)).toBe(true);
+    it("rejects the repo root itself (a rule for it would replace the whole checkout)", () => {
+      expect(isPathSafe(ctx.root, ctx.root)).toBe(false);
+      expect(isPathSafe(path.join(ctx.root, "x", ".."), ctx.root)).toBe(false);
+    });
+
+    it("does not mistake a name starting with '..' for traversal", () => {
+      expect(isPathSafe(path.join(ctx.root, "..data"), ctx.root)).toBe(true);
     });
 
     it("rejects paths that escape the repo root", () => {

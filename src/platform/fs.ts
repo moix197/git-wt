@@ -22,6 +22,82 @@ function isLink(p: string): boolean {
   }
 }
 
+/** Canonical form of a path for comparison: real path (8.3 names and links resolved), case-folded on Windows. */
+export function canonicalPath(p: string): string {
+  let r = path.resolve(p);
+  try {
+    r = fs.realpathSync.native(r);
+  } catch {
+    // does not exist (yet): compare the resolved path
+  }
+  return process.platform === "win32" ? r.toLowerCase() : r;
+}
+
+export function samePath(a: string, b: string): boolean {
+  return canonicalPath(a) === canonicalPath(b);
+}
+
+/** True if `p` is `root` or inside it (canonical comparison). */
+export function isPathInside(p: string, root: string): boolean {
+  const c = canonicalPath(p);
+  const r = canonicalPath(root);
+  return c === r || c.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
+}
+
+export type LstatFn = (p: string) => { isSymbolicLink(): boolean };
+
+/**
+ * The first path at or above `target` and strictly below `root` that is a
+ * symlink/junction, or null if there is none. `target` may be absolute or
+ * relative to `root`. Every component is lstat-ed (never followed), so a link
+ * anywhere on the way means writing/deleting at `target` would land in the
+ * link's target, i.e. outside the worktree. A missing component ends the walk
+ * (nothing deeper can exist). A target that is not below `root` at all is
+ * returned as-is: callers must treat it as unsafe.
+ */
+export function linkAtOrAbove(root: string, target: string, lstat: LstatFn = fs.lstatSync): string | null {
+  const rel = path.relative(path.resolve(root), path.resolve(root, target));
+  if (rel === "") return null;
+  if (escapes(rel)) return path.resolve(root, target);
+  let cur = path.resolve(root);
+  for (const part of rel.split(/[\\/]+/).filter(Boolean)) {
+    cur = path.join(cur, part);
+    try {
+      if (lstat(cur).isSymbolicLink()) return cur;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** `rel` (from path.relative) leaves its base: `..`, `../x` or another drive. */
+export function escapes(rel: string): boolean {
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+}
+
+/** A destination refused by assertWritableInWorktree (callers skip it with a warning). */
+export class UnsafeWriteError extends Error {}
+
+/**
+ * Throw unless `dest` may be written/deleted as part of the worktree `root`:
+ * strictly inside it, no link at any component below it (the last one is
+ * checked too unless `allowLinkAtDest`), and the real parent directory lies
+ * inside the real worktree. Defence in depth for every create-time write.
+ */
+export function assertWritableInWorktree(root: string, dest: string, allowLinkAtDest = false): void {
+  const rel = path.relative(path.resolve(root), path.resolve(dest));
+  if (rel === "" || escapes(rel)) {
+    throw new UnsafeWriteError(`refusing to write ${dest}: not inside the worktree ${root}`);
+  }
+  const link = linkAtOrAbove(root, allowLinkAtDest ? path.dirname(dest) : dest);
+  if (link) throw new UnsafeWriteError(`refusing to write ${dest}: ${link} is a link`);
+  const parent = path.dirname(path.resolve(dest));
+  if (fs.existsSync(parent) && !isPathInside(parent, root)) {
+    throw new UnsafeWriteError(`refusing to write ${dest}: its directory resolves outside the worktree ${root}`);
+  }
+}
+
 /**
  * Find every `node_modules` directory under `dir` (root and nested workspace
  * packages). Never descends into links, into `.git`, or into node_modules itself.
@@ -110,17 +186,25 @@ export function safeRemoveDir(dir: string): void {
 }
 
 /**
- * Create a symlink. On Windows, uses 'junction' type for directories
- * (no admin privileges needed). On Unix, uses regular symlinks.
+ * Create a symlink at `link` inside the worktree `root`. On Windows, uses
+ * 'junction' type for directories (no admin privileges needed). On Unix,
+ * uses regular symlinks.
+ *
+ * Whatever already sits at `link` is replaced, so `link` must be strictly
+ * inside `root` with no link among its ancestors (checked here, throws
+ * otherwise): an existing directory is only ever removed when it really is
+ * part of the worktree, never through a link into another checkout.
  */
-export function safeSymlink(target: string, link: string): void {
+export function safeSymlink(target: string, link: string, root: string): void {
   const resolvedTarget = path.resolve(target);
 
+  assertWritableInWorktree(root, link, true);
   // Ensure parent directory exists
   const linkDir = path.dirname(link);
   if (!fs.existsSync(linkDir)) {
     fs.mkdirSync(linkDir, { recursive: true });
   }
+  assertWritableInWorktree(root, link, true);
 
   // Remove existing entry at link path — may be tracked in git and materialized
   // by `git worktree add`, or a stale symlink from a prior run.

@@ -151,7 +151,7 @@ describe("platform/fs", () => {
       fs.writeFileSync(path.join(target, "file.txt"), "content");
 
       const link = path.join(ctx.root, "link-dir2");
-      safeSymlink(target, link);
+      safeSymlink(target, link, ctx.root);
 
       expect(fs.readFileSync(path.join(link, "file.txt"), "utf-8")).toBe("content");
     });
@@ -162,7 +162,7 @@ describe("platform/fs", () => {
       fs.writeFileSync(path.join(target, "file.txt"), "hello");
 
       const link = path.join(ctx.root, "link-dir");
-      safeSymlink(target, link);
+      safeSymlink(target, link, ctx.root);
 
       // Should be readable through the link
       expect(fs.readFileSync(path.join(link, "file.txt"), "utf-8")).toBe("hello");
@@ -174,7 +174,7 @@ describe("platform/fs", () => {
       fs.writeFileSync(path.join(target, "file.txt"), "data");
 
       const link = path.join(ctx.root, "deep", "nested", "link-dir");
-      safeSymlink(target, link);
+      safeSymlink(target, link, ctx.root);
 
       expect(fs.existsSync(path.join(link, "file.txt"))).toBe(true);
     });

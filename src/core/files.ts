@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { safeSymlink } from "../platform/fs.js";
+import { assertWritableInWorktree, escapes, isJunction, linkAtOrAbove, safeSymlink, UnsafeWriteError } from "../platform/fs.js";
 import { exec } from "../platform/shell.js";
 import type { FileRule } from "../types.js";
 
@@ -50,17 +50,47 @@ function expandParts(parts: string[], currentDir: string, repoRoot: string): str
 }
 
 /**
- * Verify that a resolved path stays within the repo root.
+ * Verify that a resolved path lies strictly inside the repo root. The root
+ * itself is rejected too: a rule for it would replace the whole checkout.
  * Rejects path traversal attacks from crafted configs.
  */
 export function isPathSafe(resolvedPath: string, repoRoot: string): boolean {
-  const normalizedPath = path.resolve(resolvedPath);
-  const normalizedRoot = path.resolve(repoRoot);
-  return normalizedPath.startsWith(normalizedRoot + path.sep) || normalizedPath === normalizedRoot;
+  const rel = path.relative(path.resolve(repoRoot), path.resolve(resolvedPath));
+  return rel !== "" && !escapes(rel);
+}
+
+/**
+ * A rule pattern must name something strictly inside the checkout: not
+ * absolute, and not normalising to the root (`.`, `x/..`) or above it (`..`).
+ */
+export function isPatternSafe(pattern: string): boolean {
+  if (!pattern || path.isAbsolute(pattern) || /^[a-zA-Z]:/.test(pattern) || /^[\\/]/.test(pattern)) return false;
+  const norm = path.normalize(pattern).replace(/[\\/]+$/, "");
+  return norm !== "" && norm !== "." && norm !== ".." && !norm.startsWith(`..${path.sep}`);
+}
+
+/** True if the tree at `dir` contains a symlink/junction (not following any). */
+function containsLink(dir: string): boolean {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  return entries.some((e) => {
+    const full = path.join(dir, e.name);
+    const st = fs.lstatSync(full);
+    return st.isSymbolicLink() || (st.isDirectory() && containsLink(full));
+  });
 }
 
 /**
  * Apply file rules: copy or symlink files from main worktree to new worktree.
+ *
+ * Nothing is ever written, deleted, copied or linked at a destination that is
+ * reached through a link: once an earlier rule linked `apps`, `apps/web/data`
+ * in the worktree IS main's `apps/web/data`, so a later rule for it is skipped
+ * (its content is already shared through the parent link).
  */
 export function applyFileRules(
   rules: FileRule[],
@@ -68,6 +98,10 @@ export function applyFileRules(
   worktreePath: string,
 ): void {
   for (const rule of rules) {
+    if (!isPatternSafe(rule.pattern)) {
+      console.warn(`Skipping unsafe pattern '${rule.pattern}': it must name a path inside the checkout.`);
+      continue;
+    }
     const sources = expandPattern(rule.pattern, repoRoot);
 
     for (const source of sources) {
@@ -79,27 +113,50 @@ export function applyFileRules(
       // Compute relative path from repo root to get destination
       const relPath = path.relative(repoRoot, source);
       const dest = path.join(worktreePath, relPath);
+      const shown = relPath.split(path.sep).join("/");
 
-      // Ensure parent dir exists
-      const destDir = path.dirname(dest);
-      if (!fs.existsSync(destDir)) {
-        fs.mkdirSync(destDir, { recursive: true });
+      // A link above the destination means it lives in the link's target.
+      const parentLink = linkAtOrAbove(worktreePath, path.dirname(dest));
+      if (parentLink) {
+        const via = path.relative(worktreePath, parentLink).split(path.sep).join("/");
+        console.warn(`Skipping '${shown}' (${rule.strategy}): '${via}' is already a link, so its content is shared.`);
+        continue;
       }
 
-      if (rule.strategy === "copy") {
-        const stat = fs.statSync(source);
-        if (stat.isDirectory()) {
-          fs.cpSync(source, dest, { recursive: true });
-        } else {
-          fs.copyFileSync(source, dest);
+      try {
+        if (rule.strategy === "copy") {
+          copyIntoWorktree(source, dest, worktreePath, shown);
+        } else if (rule.strategy === "symlink") {
+          safeSymlink(source, dest, worktreePath);
+          if (fs.statSync(source).isDirectory()) {
+            ensureLinkIgnored(repoRoot, worktreePath, relPath);
+          }
         }
-      } else if (rule.strategy === "symlink") {
-        safeSymlink(source, dest);
-        if (fs.statSync(source).isDirectory()) {
-          ensureLinkIgnored(repoRoot, worktreePath, relPath);
-        }
+      } catch (err) {
+        if (!(err instanceof UnsafeWriteError)) throw err;
+        console.warn(`Skipping '${shown}' (${rule.strategy}): ${err.message}`);
       }
     }
+  }
+}
+
+function copyIntoWorktree(source: string, dest: string, worktreePath: string, shown: string): void {
+  // The parent chain is link-free; a link AT the destination is ours to
+  // replace (unlinking never follows it), anything else gets written in place.
+  assertWritableInWorktree(worktreePath, dest, true);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  assertWritableInWorktree(worktreePath, dest, true);
+  if (isJunction(dest)) fs.unlinkSync(dest);
+
+  if (fs.statSync(source).isDirectory()) {
+    // Copying over an existing tree would write through any link inside it.
+    if (fs.existsSync(dest) && containsLink(dest)) {
+      console.warn(`Skipping '${shown}' (copy): the existing directory in the worktree contains links.`);
+      return;
+    }
+    fs.cpSync(source, dest, { recursive: true });
+  } else {
+    fs.copyFileSync(source, dest);
   }
 }
 

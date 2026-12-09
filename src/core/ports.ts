@@ -4,6 +4,7 @@ import { getCommonDir } from "./config.js";
 import { PORTS_FILENAME } from "../constants.js";
 import type { PortStore, PortsConfig } from "../types.js";
 import { readJson, updateJson } from "./store.js";
+import { linkAtOrAbove, type LstatFn } from "../platform/fs.js";
 
 function getPortsPath(): string {
   const gitDir = getCommonDir();
@@ -124,6 +125,40 @@ export function rewritePorts(
 }
 
 /**
+ * The worktree's own .env files: `.env` at the root and `apps/*\/.env*`.
+ * Anything reached through a link (the file itself, `apps`, or `apps/<x>`)
+ * belongs to the link target, usually the main checkout, so it is neither
+ * listed through nor returned; a one-line notice says so.
+ */
+export function findEnvFiles(worktreePath: string, lstat: LstatFn = fs.lstatSync): string[] {
+  const owned = (p: string): boolean => {
+    const link = linkAtOrAbove(worktreePath, p, lstat);
+    if (!link) return true;
+    const rel = (q: string) => path.relative(worktreePath, q).split(path.sep).join("/");
+    console.log(`Skipping ${rel(p)}: '${rel(link)}' is a link, so the file is not this worktree's to rewrite.`);
+    return false;
+  };
+  const files: string[] = [];
+  const rootEnv = path.join(worktreePath, ".env");
+  if (fs.existsSync(rootEnv) && owned(rootEnv)) files.push(rootEnv);
+
+  const appsDir = path.join(worktreePath, "apps");
+  if (fs.existsSync(appsDir) && owned(appsDir)) {
+    for (const app of fs.readdirSync(appsDir, { withFileTypes: true })) {
+      if (!app.isDirectory()) continue;
+      const appDir = path.join(appsDir, app.name);
+      if (!owned(appDir)) continue;
+      for (const file of fs.readdirSync(appDir)) {
+        if (file.startsWith(".env") && owned(path.join(appDir, file))) {
+          files.push(path.join(appDir, file));
+        }
+      }
+    }
+  }
+  return files;
+}
+
+/**
  * Rewrite ports in all .env files within a worktree directory.
  */
 export function rewritePortsInWorktree(
@@ -131,20 +166,8 @@ export function rewritePortsInWorktree(
   offset: number,
   config: PortsConfig,
 ): void {
-  rewriteEnvFile(path.join(worktreePath, ".env"), offset, config);
-
-  // Also handle apps/*/.env* pattern
-  const appsDir = path.join(worktreePath, "apps");
-  if (fs.existsSync(appsDir)) {
-    for (const app of fs.readdirSync(appsDir, { withFileTypes: true })) {
-      if (!app.isDirectory()) continue;
-      const appDir = path.join(appsDir, app.name);
-      for (const file of fs.readdirSync(appDir)) {
-        if (file.startsWith(".env")) {
-          rewriteEnvFile(path.join(appDir, file), offset, config);
-        }
-      }
-    }
+  for (const filePath of findEnvFiles(worktreePath)) {
+    rewriteEnvFile(filePath, offset, config);
   }
 }
 
@@ -193,7 +216,7 @@ export function setEnvVar(
 /**
  * Apply per-worktree unique env vars to all .env files in a worktree.
  * Templates in values support {repo} and {branch} (sanitized).
- * Walks the same set of .env files as rewritePortsInWorktree.
+ * Walks the same set of .env files as rewritePortsInWorktree (findEnvFiles).
  */
 export function applyUniqueEnvVars(
   worktreePath: string,
@@ -203,20 +226,7 @@ export function applyUniqueEnvVars(
   const entries = Object.entries(vars);
   if (entries.length === 0) return;
 
-  const targets: string[] = [path.join(worktreePath, ".env")];
-
-  const appsDir = path.join(worktreePath, "apps");
-  if (fs.existsSync(appsDir)) {
-    for (const app of fs.readdirSync(appsDir, { withFileTypes: true })) {
-      if (!app.isDirectory()) continue;
-      const appDir = path.join(appsDir, app.name);
-      for (const file of fs.readdirSync(appDir)) {
-        if (file.startsWith(".env")) {
-          targets.push(path.join(appDir, file));
-        }
-      }
-    }
-  }
+  const targets = findEnvFiles(worktreePath);
 
   for (const filePath of targets) {
     if (!fs.existsSync(filePath)) continue;
