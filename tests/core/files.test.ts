@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createTempDir, createFileStructure, type TempDirContext } from "../helpers/mock-fs.js";
@@ -245,5 +245,48 @@ describe("core/files directory symlink rules (real git)", () => {
     const crlf = readExclude();
     expect(ensureLinkIgnored(repo.repoRoot, wt, odd)).toBe(false);
     expect(readExclude()).toBe(crlf);
+  });
+
+  it("updates the shared exclude file under its lock, writing a temp file then renaming it", () => {
+    repo.git("commit", "--allow-empty", "-m", "base");
+    repo.git("worktree", "add", wt, "-b", "feat");
+    createFileStructure(repo.repoRoot, { ".gitignore": "data/\n", "data/x.txt": "x" });
+    fs.symlinkSync(path.join(repo.repoRoot, "data"), path.join(wt, "data"), process.platform === "win32" ? "junction" : "dir");
+    expect(status()).toContain("data");
+    fs.mkdirSync(path.dirname(excludePath()), { recursive: true });
+    fs.writeFileSync(excludePath(), "# user line\n*.tmp\n");
+
+    // Another process holds the lock in the middle of its own read-modify-write:
+    // it read the file, and writes its snapshot plus one line before releasing.
+    const lock = `${excludePath()}.lock`;
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        "const fs=require('fs');const [ex,lock]=process.argv.slice(1);const snap=fs.readFileSync(ex,'utf-8');" +
+          "fs.writeFileSync(lock,'other');setTimeout(()=>{fs.writeFileSync(ex,snap+'/other-line\\n');fs.unlinkSync(lock);},800);",
+        excludePath(),
+        lock,
+      ],
+      { stdio: "ignore" },
+    );
+    const deadline = Date.now() + 10_000;
+    while (!fs.existsSync(lock) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    expect(fs.existsSync(lock)).toBe(true);
+
+    const writes = vi.spyOn(fs, "writeFileSync");
+    const renames = vi.spyOn(fs, "renameSync");
+    try {
+      expect(ensureLinkIgnored(repo.repoRoot, wt, "data")).toBe(true);
+    } finally {
+      child.kill();
+    }
+    const ex = readExclude();
+    expect(ex).toBe("# user line\n*.tmp\n/other-line\n/data\n");
+    expect(writes.mock.calls.some(([f]) => path.resolve(String(f)) === path.resolve(excludePath()))).toBe(false);
+    expect(renames.mock.calls.some(([, to]) => path.resolve(String(to)) === path.resolve(excludePath()))).toBe(true);
+    expect(fs.readdirSync(path.dirname(excludePath()))).toEqual(["exclude"]);
+    writes.mockRestore();
+    renames.mockRestore();
   });
 });

@@ -12,6 +12,7 @@ import {
   UnsafeWriteError,
 } from "../platform/fs.js";
 import { exec } from "../platform/shell.js";
+import { withLock, writeFileAtomic } from "./store.js";
 import type { FileRule } from "../types.js";
 
 /**
@@ -302,11 +303,15 @@ export function ensureLinkIgnored(mainRoot: string, worktreePath: string, relPat
   }
 
   const line = `/${escapeIgnorePattern(rel)}`;
-  const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, "utf-8") : "";
-  if (existing.split(/\r?\n/).includes(line)) return false;
-
   fs.mkdirSync(path.dirname(excludeFile), { recursive: true });
-  const sep = existing.length === 0 || existing.endsWith("\n") ? "" : "\n";
-  fs.writeFileSync(excludeFile, `${existing}${sep}${line}\n`, "utf-8");
-  return true;
+  // Shared by every worktree: parallel creates serialise on `<exclude>.lock`
+  // and replace the file atomically, so no one reads a half-written file or
+  // writes back a stale copy over another run's (or the user's) lines.
+  return withLock(excludeFile, () => {
+    const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, "utf-8") : "";
+    if (existing.split(/\r?\n/).includes(line)) return false;
+    const sep = existing.length === 0 || existing.endsWith("\n") ? "" : "\n";
+    writeFileAtomic(excludeFile, `${existing}${sep}${line}\n`);
+    return true;
+  });
 }

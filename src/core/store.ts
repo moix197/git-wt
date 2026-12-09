@@ -37,8 +37,13 @@ export function readJson<T>(file: string, fallback: () => T): T {
 
 /** Write `data` as JSON so readers see either the old or the new file, never a partial one. */
 export function writeJsonAtomic(file: string, data: unknown): void {
+  writeFileAtomic(file, JSON.stringify(data, null, 2));
+}
+
+/** Write `content` so readers see either the old or the new file, never a partial one. */
+export function writeFileAtomic(file: string, content: string): void {
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf-8");
+  fs.writeFileSync(tmp, content, "utf-8");
   // On Windows a concurrent reader can briefly block the rename.
   for (let attempt = 0; ; attempt++) {
     try {
