@@ -48,7 +48,7 @@ git-wt create my-feature --from develop --local --port 3500
 
 What happens:
 1. Creates the worktree at `../<repo>--<branch>/` (sibling directory)
-2. Applies the file rules: copies `.env` files, links `.vscode/`, `.claude/` and `CLAUDE.md` from the main checkout — but only paths that are **not tracked** in the worktree (see [Configuration](#configuration))
+2. Applies the file rules: copies `.env` files, links `.vscode/`, `.claude/` and `CLAUDE.md` from the main checkout — but only paths that are **not tracked** in the worktree, and a link only for a path that is **gitignored** and **never tracked by any commit** (see [Configuration](#configuration))
 3. Allocates a unique port and rewrites `PORT`/`WS_PORT` in `.env`
 4. Writes any configured unique env vars (e.g. `COMPOSE_PROJECT_NAME`) — see [Docker / Compose isolation](#docker--compose-isolation)
 5. Runs `{pm} install` (detected package manager)
@@ -83,7 +83,7 @@ git-wt merge my-feature --remove
 
 Safely remove a worktree. It **refuses** (exit code 1, nothing deleted) when:
 
-- the worktree has uncommitted changes, including untracked files (anything inside a symlinked/junctioned directory does not count: it belongs to the link target, which is never touched; `symlink` rules only ever link paths that are untracked in the worktree, so no tracked file of the worktree lives in a link target),
+- the worktree has uncommitted changes, including untracked files (anything inside a symlinked/junctioned directory does not count: it belongs to the link target, which is never touched; `symlink` rules only ever link paths that are gitignored and never tracked, so no tracked file of the worktree lives in a link target),
 - the worktree has initialised submodules: git keeps a worktree's submodule repositories inside its registration (`.git/worktrees/<id>/modules/<name>`), which removal deletes, so submodule commits that were not pushed would be lost. Push them first, then use `--force` (`git worktree remove` refuses such worktrees too),
 - the worktree's `.git` file points at its registration but git cannot read it, so its changes cannot be checked,
 - the worktree is locked (`git worktree lock`), or
@@ -101,7 +101,7 @@ If the directory is already gone, only its registration is dropped. If the regis
 
 Each registration is identified by its path as written, without following links (8.3 short names, case and separators do not matter): an entry whose path reaches another worktree's directory through a junction can never be mistaken for that worktree, and dropping a registration only ever deletes that entry's own `.git/worktrees/<id>` directory.
 
-**What gets deleted:** everything in the worktree directory, **including gitignored files** such as build output, caches or a copied `.env`, and the worktree's registration (with any submodule repositories in it, see above). Ignored files are not counted as "uncommitted changes", so `remove --yes` deletes them without asking; keep anything you need outside the worktree or in a linked directory. Linked directories (junctions/symlinks created by `symlink` rules, or your own) are only **unlinked** by `remove`: their targets and contents are never deleted. (This is about `git-wt remove`; git commands you run inside the worktree are covered by the rule that tracked paths are never linked, see [Configuration](#configuration).)
+**What gets deleted:** everything in the worktree directory, **including gitignored files** such as build output, caches or a copied `.env`, and the worktree's registration (with any submodule repositories in it, see above). Ignored files are not counted as "uncommitted changes", so `remove --yes` deletes them without asking; keep anything you need outside the worktree or in a linked directory. Linked directories (junctions/symlinks created by `symlink` rules, or your own) are only **unlinked** by `remove`: their targets and contents are never deleted. (This is about `git-wt remove`; for git commands you run inside the worktree see [when a `symlink` rule links](#configuration) and [linked directories are shared, not protected](#linked-directories-are-shared-not-protected).)
 
 The base is the `--from` ref recorded at create time (`git config branch.<name>.gitwt-base`). For worktrees created before that existed it falls back to the stored metadata, then the config `baseBranch`, then `origin/HEAD`, then `main`/`master`. A branch with no new commits counts as merged. `--force` bypasses the overridable checks.
 
@@ -173,16 +173,35 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
   // "symlink" alike, and the worktree keeps its own checked-out copy. Linking
   // a tracked path would let git commands in the worktree (checkout, stash,
   // clean, commit -a) act on the main checkout's files; copying one would
-  // make the fresh worktree dirty. A "symlink" rule on a directory (e.g. "data" or the
-  // nested ".suite/verified") creates a junction (Windows) / symlink to the
-  // main checkout's directory, creating parent dirs as needed. Gitignore the
-  // directory (e.g. "data/") to keep the link out of `git status`. Only if the
-  // path is ignored in the main checkout but git still shows the link as
-  // untracked in the worktree is an exact `/path` entry added to
-  // .git/info/exclude. That file is shared: the entry applies to the main
-  // checkout and to EVERY worktree, not just this one. Paths you have not
-  // ignored are never excluded; their links show in `git status` but do not
-  // block `remove`.
+  // make the fresh worktree dirty.
+  // A "symlink" rule (e.g. "data" or the nested ".suite/verified") creates a
+  // junction (Windows) / symlink to the main checkout's file or directory,
+  // creating parent dirs as needed, ONLY when all of these hold:
+  //   1. it is not tracked in the worktree now (above);
+  //   2. it is gitignored in the worktree (e.g. "data/" in .gitignore). git
+  //      for Windows reads and writes through a junction as if it were a
+  //      plain directory, so a link to a non-ignored path would let
+  //      `git add -A` stage the main checkout's files and `reset --hard` or
+  //      `stash` delete them;
+  //   3. no commit reachable from any ref (branches, tags, stash, every
+  //      worktree's HEAD) has ever tracked anything at or under the path
+  //      (`git rev-list --all --full-history -1 -- <path>`): a checkout,
+  //      reset, rebase, bisect or `git-wt merge` to such a commit would write
+  //      into or delete the main checkout's copy through the link.
+  // Otherwise nothing is created and one line is printed, e.g.
+  //   Skipping 'data' (symlink): it is not gitignored, so it was not linked
+  //   (...). Add it to .gitignore to share it.
+  //   Skipping 'data' (symlink): commit 1a2b3c4 tracks it (or something
+  //   under it), so it was not linked: ...
+  // If git cannot answer either check, the rule is skipped as well.
+  // When the path is ignored only in the main checkout (say, by an
+  // uncommitted .gitignore line that the worktree's branch does not have),
+  // an exact `/path` entry is added to .git/info/exclude so the link is
+  // ignored in the worktree too. That file is shared: the entry applies to
+  // the main checkout and to EVERY worktree, not just this one. It is never
+  // written for a path that is not ignored in the main checkout. Whether
+  // the link really is ignored is checked with `git check-ignore` after it
+  // is created; if not, the link alone is removed and the rule skipped.
   // Patterns must name something inside the checkout: ".", "x/..", "..",
   // and absolute paths are skipped with a warning. Nothing named ".git" (in
   // any case, at any depth) is ever copied, linked or replaced: such patterns
@@ -232,17 +251,28 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
 
 ### Defaults (zero-config)
 
-**Behaviour change:** earlier versions replaced a tracked `.vscode/`, `.claude/` or `CLAUDE.md` in the new worktree with a link to the main checkout. Now every rule skips paths that are tracked in the worktree (with a warning), so in repositories that commit those, each worktree keeps its own checked-out copy and nothing is shared. Untracked or gitignored paths are still copied/linked as before. A `copy` rule over a tracked path (e.g. a committed `.env.example` matched by `.env.*`) is skipped the same way.
+**Behaviour change:** earlier versions replaced a tracked `.vscode/`, `.claude/` or `CLAUDE.md` in the new worktree with a link to the main checkout. Now every rule skips paths that are tracked in the worktree (with a warning), so in repositories that commit those, each worktree keeps its own checked-out copy and nothing is shared. A `copy` rule over a tracked path (e.g. a committed `.env.example` matched by `.env.*`) is skipped the same way; untracked paths are still copied as before.
+
+**Behaviour change:** `.claude/`, `.vscode/` and `CLAUDE.md` (and any path of your own `symlink` rules) are now linked **only when they are gitignored and were never tracked by any commit**. Earlier versions also linked them when they were merely untracked; an untracked, non-ignored `.claude/` or `.vscode/` is now skipped with a warning, and the worktree has none. Add the path to `.gitignore` to share it. (On Windows without Developer Mode, a file such as `CLAUDE.md` that cannot be symlinked is copied instead, under the same conditions.)
 
 | What | Strategy | Why |
 |------|----------|-----|
 | `.env` (root) | **copy** | Secrets + port values; each worktree gets its own |
 | `.env.*` (root) | **copy** | Catches `.env.local`, `.env.docker`, etc. |
 | `apps/*/.env*` | **copy** | Per-app env files in monorepo apps |
-| `.vscode/` | **symlink** | IDE settings stay consistent across worktrees (only if untracked) |
-| `CLAUDE.md`, `.claude/` | **symlink** | Claude Code settings shared (only if untracked; replace via your own `files` list) |
+| `.vscode/` | **symlink** | IDE settings stay consistent across worktrees (only if gitignored and never tracked) |
+| `CLAUDE.md`, `.claude/` | **symlink** | Claude Code settings shared (only if gitignored and never tracked; replace via your own `files` list) |
 | `node_modules/` | **reinstall** | Lockfile makes it deterministic; symlinks would break hoisting |
 | `.turbo/`, `.next/` | **ignore** | Auto-regenerated on first run |
+
+### Linked directories are shared, not protected
+
+A linked directory is the main checkout's directory. The rules above only keep git's *own* bookkeeping (staging, checkout, reset, stash, merge) from acting on it; anything that acts on the content inside the link acts on the main checkout's copy, and on every other worktree that links it. That includes editing or deleting files there, build tools writing into it, `git clean -fdx -- data/sub` (or `-x` on any path under the link), `git clean` run with the current directory inside the linked directory, and `git add -f` of a path under it (which tracks main's file; a later checkout or reset then writes through the link). The checks are made once, at `create`: a commit made later (in any worktree) that tracks something under the path, or a `.gitignore` change that stops ignoring it, is not detected. Link only directories whose sharing is the point, such as caches or local settings, and keep anything you cannot afford to lose out of them.
+
+Known limits, not handled:
+
+- **Volume mount points** inside a worktree (a directory where another volume is mounted) are not detected as links: `remove` deletes through them like ordinary directories. Do not mount volumes inside a worktree.
+- **Stale-lock takeover** (the `.lock` files that serialise updates of `git-wt-meta.json`, `git-wt-ports.json` and `.git/info/exclude`, taken over after 60 seconds) has a narrow window when several processes find the same stale lock at once: two of them can end up in the critical section together. The worst case is a lost entry in the meta file (or in the ports file, so a port offset could be handed out twice) or a lost line in the exclude file; the files are always replaced atomically, so they are never left half-written.
 
 ## How Ports Work
 
