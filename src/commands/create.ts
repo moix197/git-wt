@@ -66,6 +66,7 @@ export const createCommand = new Command("create")
 
     // Create worktree
     console.log(`Creating worktree at ${worktreePath}...`);
+    const existedBefore = branchExists(branch);
     let created = false;
     try {
       createWorktree(worktreePath, branch, startRef);
@@ -75,7 +76,10 @@ export const createCommand = new Command("create")
       console.log(`Branch '${branch}' may already exist, trying to attach...`);
       addExistingBranch(worktreePath, branch);
     }
-    if (created) {
+    // Also when `worktree add -b` created the branch but failed afterwards
+    // (e.g. its retry hit "already exists") and the attach fallback took over:
+    // the branch is still this invocation's, from --from.
+    if (created || (!existedBefore && !baseRecorded(branch))) {
       // Remember the base so `remove` can verify the branch was merged into it.
       try {
         recordBase(branch, opts.from);
@@ -130,3 +134,20 @@ export const createCommand = new Command("create")
     console.log(`  From:   ${startRef}`);
     console.log(`  Path:   ${worktreePath}`);
   });
+
+function branchExists(branch: string): boolean {
+  try {
+    exec("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function baseRecorded(branch: string): boolean {
+  try {
+    return exec("git", ["config", "--get", `branch.${branch}.gitwt-base`]) !== "";
+  } catch {
+    return false;
+  }
+}
