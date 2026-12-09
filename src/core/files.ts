@@ -1,5 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import {
   assertWritableInWorktree,
   escapes,
@@ -223,6 +225,187 @@ export function ancestorTrackedAsNonDir(
   return null;
 }
 
+/** The environment for git in a scratch repository: pathspec variables gone, and nothing pointing git at another repository. */
+function scratchEnv(): NodeJS.ProcessEnv {
+  const env = pathspecEnv();
+  for (const k of Object.keys(env)) {
+    if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/i.test(k)) {
+      delete env[k];
+    }
+  }
+  return env;
+}
+
+/** Run git, returning stdout as a Buffer; `ok` lists the exit codes that are not failures. Throws otherwise. */
+function gitBuffer(args: string[], opts: { env?: NodeJS.ProcessEnv; input?: Buffer | string; ok?: number[] } = {}): Buffer {
+  const r = spawnSync("git", args, {
+    env: opts.env ?? pathspecEnv(),
+    input: opts.input,
+    maxBuffer: 1024 * 1024 * 1024,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  if (r.error) throw r.error;
+  if (!(opts.ok ?? [0]).includes(r.status ?? -1)) {
+    throw new Error(`git ${args[0] === "-C" ? args[2] : args[0]} failed (${r.status}): ${String(r.stderr).trim()}`);
+  }
+  return r.stdout;
+}
+
+/**
+ * For a link at `rel` (forward slashes): a commit in HISTORY with a version of
+ * a `.gitignore` that applies to `rel` (the root one, or the one in a proper
+ * ancestor directory of it, any case) under which `rel` itself can be NOT
+ * ignored even with the exact `/rel` line in `info/exclude`; null if there is
+ * none, undefined if git cannot tell.
+ *
+ * Why only `rel` itself matters: every `.gitignore` outranks `info/exclude`,
+ * and among `.gitignore` files the deepest one with a matching pattern decides
+ * (its last matching pattern). So with the `/rel` line present, `rel` is
+ * ignored in a checkout unless some `.gitignore` there has a negation as its
+ * last pattern matching `rel` (an excluded ancestor only makes it more
+ * ignored). And git never looks inside an ignored directory: nothing under it
+ * can be re-included, staged, stashed or cleaned (`!*.json` under an excluded
+ * `data` re-includes nothing). Versions of a `.gitignore` INSIDE the linked
+ * directory need no check: they can only match paths under `rel`, which is
+ * ignored as a whole, and none exists anyway, because no commit in HISTORY
+ * tracks anything under `rel` (trackedInHistory, checked first).
+ *
+ * Every distinct blob found at one of those paths, in any commit of HISTORY
+ * (`log --raw` with `--diff-merges=separate --root --full-history` lists each
+ * blob in the commit that introduces it, merge resolutions and stash
+ * untracked-file commits included), that contains a `!` at all, is evaluated
+ * by real git, in isolation, in a scratch repository: the blob as `.gitignore`
+ * at its depth, ending with extra lines that re-include every directory
+ * between it and `rel` (so an ancestor it excludes cannot hide a negation
+ * matching `rel`, which a deeper `.gitignore` in the same commit could
+ * re-include), `rel` present on disk as a directory and, separately, as a
+ * file, the `/rel` line in `info/exclude`, `check-ignore --no-index -v` with
+ * `core.ignorecase` both true and false. Any probe that is not positively
+ * ignored blocks the link. Two control probes (one that must be re-included,
+ * one that must be ignored) make an unexpected answer from git fail closed.
+ */
+export function gitignoreReincludes(
+  worktreePath: string,
+  rel: string,
+): { gitignore: string; commit: string } | null | undefined {
+  if (!isOwnTop(worktreePath)) return undefined;
+  const parts = rel.split("/");
+  const candidates: { level: string; gitignore: string; blob: string; commit: string }[] = [];
+  try {
+    for (let i = 0; i < parts.length; i++) {
+      const level = parts.slice(0, i).join("/");
+      const gitignore = level ? `${level}/.gitignore` : ".gitignore";
+      const out = gitBuffer([
+        "-C", worktreePath, "-c", "core.quotepath=true", "log", ...HISTORY,
+        "--diff-merges=separate", "--root", "--no-renames", "--raw", "--no-abbrev", "--no-color",
+        "--no-show-signature", "--no-ext-diff", "--format=%H",
+        "--", literalPathspec(gitignore), excludeBelowPathspec(gitignore),
+      ]).toString("utf-8");
+      const seen = new Set<string>();
+      let commit = "";
+      for (const line of out.split("\n")) {
+        if (/^[0-9a-f]{40,64}$/.test(line)) {
+          commit = line;
+          continue;
+        }
+        const m = /^:\d+ (\d+) [0-9a-f]+ ([0-9a-f]+) /.exec(line);
+        if (!m || !commit || /^0+$/.test(m[2]) || seen.has(m[2])) continue;
+        // 100644/100755 files and 120000 symlinks (git does not read a symlinked .gitignore; checking its text is merely conservative).
+        if (!["100644", "100755", "120000"].includes(m[1])) continue;
+        seen.add(m[2]);
+        candidates.push({ level, gitignore, blob: m[2], commit });
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  if (candidates.length === 0) return null;
+
+  // Read every candidate blob in one call; only one containing a `!` can negate anything.
+  let contents: Buffer[];
+  try {
+    const out = gitBuffer(["-C", worktreePath, "cat-file", "--batch"], {
+      input: candidates.map((c) => `${c.blob}\n`).join(""),
+    });
+    contents = [];
+    let pos = 0;
+    for (const c of candidates) {
+      const nl = out.indexOf(0x0a, pos);
+      const header = out.subarray(pos, nl).toString("utf-8").split(" ");
+      if (nl < 0 || header[0] !== c.blob || header.length !== 3) return undefined;
+      const size = Number(header[2]);
+      contents.push(out.subarray(nl + 1, nl + 1 + size));
+      pos = nl + 1 + size + 1;
+    }
+  } catch {
+    return undefined;
+  }
+  const negating = candidates.map((c, i) => ({ ...c, content: contents[i] })).filter((c) => c.content.includes(0x21));
+  if (negating.length === 0) return null;
+
+  let scratch: string | undefined;
+  try {
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), "git-wt-ignore-"));
+    const env = scratchEnv();
+    gitBuffer(["-C", scratch, "init", "-q"], { env });
+    const exclude: string[] = [];
+    const probes: { path: string; expectIgnored?: boolean; candidate?: number }[] = [];
+    // Controls: `c/x` re-included by a negation, `i/x` ignored by info/exclude alone.
+    fs.mkdirSync(path.join(scratch, "c", "x"), { recursive: true });
+    fs.writeFileSync(path.join(scratch, "c", ".gitignore"), "!/x\n");
+    fs.mkdirSync(path.join(scratch, "i", "x"), { recursive: true });
+    exclude.push("/c/x", "/i/x");
+    probes.push({ path: "c/x", expectIgnored: false }, { path: "i/x", expectIgnored: true });
+    negating.forEach((c, n) => {
+      const below = c.level ? parts.slice(c.level.split("/").length) : parts;
+      // Re-include each directory between the .gitignore and `rel` (exact, anchored, escaped), after its own lines.
+      const reinclude = below.slice(0, -1).map((_, k) => `!/${escapeIgnorePattern(below.slice(0, k + 1).join("/"))}`);
+      const sep = c.content.length === 0 || c.content[c.content.length - 1] === 0x0a ? "" : "\n";
+      const ignoreFile = Buffer.concat([c.content, Buffer.from(`${sep}${reinclude.map((l) => `${l}\n`).join("")}`)]);
+      for (const kind of ["d", "f"]) {
+        const prefix = `${kind}${n}`;
+        const levelDir = path.join(scratch!, prefix, ...(c.level ? c.level.split("/") : []));
+        fs.mkdirSync(levelDir, { recursive: true });
+        fs.writeFileSync(path.join(levelDir, ".gitignore"), ignoreFile);
+        const target = path.join(scratch!, prefix, ...parts);
+        fs.mkdirSync(kind === "d" ? target : path.dirname(target), { recursive: true });
+        if (kind === "f") fs.writeFileSync(target, "");
+        exclude.push(`/${prefix}/${escapeIgnorePattern(rel)}`);
+        probes.push({ path: `${prefix}/${rel}`, candidate: n });
+      }
+    });
+    fs.mkdirSync(path.join(scratch, ".git", "info"), { recursive: true });
+    fs.writeFileSync(path.join(scratch, ".git", "info", "exclude"),exclude.map((l) => `${l}\n`).join(""));
+    for (const icase of ["true", "false"]) {
+      const out = gitBuffer(
+        ["-C", scratch, "-c", `core.ignorecase=${icase}`, "check-ignore", "--no-index", "--stdin", "-z", "-v", "-n"],
+        { env, input: probes.map((p) => `${p.path}\0`).join(""), ok: [0, 1] },
+      )
+        .toString("utf-8")
+        .split("\0");
+      // -z -v -n: <source> NUL <line> NUL <pattern> NUL <path> NUL, one record per probe, in order.
+      if (out.length < probes.length * 4) return undefined;
+      for (let k = 0; k < probes.length; k++) {
+        const [source, , pattern, shown] = out.slice(k * 4, k * 4 + 4);
+        if (shown !== probes[k].path) return undefined;
+        const ignored = source !== "" && pattern !== "" && !pattern.startsWith("!");
+        const p = probes[k];
+        if (p.expectIgnored !== undefined) {
+          if (ignored !== p.expectIgnored) return undefined;
+        } else if (!ignored) {
+          const c = negating[p.candidate!];
+          return { gitignore: c.gitignore, commit: c.commit };
+        }
+      }
+    }
+    return null;
+  } catch {
+    return undefined;
+  } finally {
+    if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 /** `git check-ignore` for `rel` in `dir`: true/false, undefined if git cannot tell. */
 function checkIgnored(dir: string, rel: string): boolean | undefined {
   if (!isOwnTop(dir)) return undefined;
@@ -257,7 +440,8 @@ function ignoredInMain(repoRoot: string, rel: string, isDir?: boolean): boolean 
  * stages main's files and `reset --hard` or `stash` deletes them through the
  * link), and no commit may track it, or have one of its parent directories as
  * a file (checkout/reset/rebase to it would write into or delete the main
- * checkout's copy).
+ * checkout's copy), or have a `.gitignore` whose negation re-includes it over
+ * the exclude line (on that commit it would be untracked, not ignored).
  * Ignored means ignored in the MAIN checkout (asked as `rel/` for a directory
  * too, so a `dir/` pattern matches whatever the source is). What the
  * worktree's current branch ignores does not count: the worktree can check
@@ -291,6 +475,15 @@ function linkRefusal(repoRoot: string, worktreePath: string, rel: string, isDir:
       `checking out a commit that has it as a file would delete the main checkout's copy through the link.`
     );
   }
+  const reinclude = gitignoreReincludes(worktreePath, rel);
+  if (reinclude === undefined) return "could not check with git whether any .gitignore in history re-includes it, so it was not linked.";
+  if (reinclude) {
+    return (
+      `commit ${short(reinclude.commit)} has a version of '${reinclude.gitignore}' that can re-include it (a '!' pattern), so it was not linked: ` +
+      `.gitignore rules outrank info/exclude, so on such a commit git in the worktree would see the main checkout's files as untracked, ` +
+      `and add -A + reset --hard, stash -u or clean could delete them through the link.`
+    );
+  }
   return null;
 }
 
@@ -304,8 +497,9 @@ const NOT_IGNORED =
  * (checked per match with `git ls-files`): a tracked path keeps the copy that
  * `git worktree add` checked out, and the rule is skipped with a warning.
  * A `symlink` rule additionally needs the path to be gitignored in the main
- * checkout, never tracked by any commit reachable from any ref or reflog, and
- * no parent directory of it tracked as a file by one (see linkRefusal);
+ * checkout, never tracked by any commit reachable from any ref or reflog, no
+ * parent directory of it tracked as a file by one, and no version of an
+ * applicable `.gitignore` in one that can re-include it (see linkRefusal);
  * otherwise it is skipped with a warning and nothing is created. A created
  * link gets an exact `info/exclude` line and is kept only if git then
  * positively reports it ignored in the worktree.
@@ -376,7 +570,9 @@ export function applyFileRules(
           }
           safeSymlink(source, dest, worktreePath);
           // The created entry must end up positively ignored in the worktree:
-          // the exact exclude line (on every branch), then `check-ignore` on
+          // the exact exclude line (which holds on any commit whose .gitignore
+          // files do not re-include the path; linkRefusal checked that no
+          // commit in history has such a version), then `check-ignore` on
           // the entry itself. Anything else, a failure included, takes it away
           // again; only the entry we just created is unlinked, never anything
           // through it.
@@ -447,16 +643,20 @@ export function escapeIgnorePattern(rel: string): string {
 }
 
 /**
- * Make a link created in the worktree ignored on EVERY branch the worktree may
- * check out, not just the current one: an exact, anchored `/rel` line in
- * `info/exclude`. A branch whose .gitignore lacks the path (an older branch,
- * say) would otherwise see the link as untracked, and `add -A` + `reset
- * --hard` or a checkout back would delete the main checkout's files through
- * it. It also covers a trailing-slash rule (`data/`) that git may not apply
- * to a symlink, which it can treat as a non-directory.
+ * Make a link created in the worktree ignored on the other branches the
+ * worktree may check out, not just the current one: an exact, anchored `/rel`
+ * line in `info/exclude`. A branch whose .gitignore lacks the path (an older
+ * branch, say) would otherwise see the link as untracked, and `add -A` +
+ * `reset --hard` or a checkout back would delete the main checkout's files
+ * through it. It also covers a trailing-slash rule (`data/`) that git may not
+ * apply to a symlink, which it can treat as a non-directory. Every
+ * `.gitignore` outranks it: a negation there that matches the path (`!data/`,
+ * `!*\/`) re-includes it. linkRefusal refuses a link when any version of an
+ * applicable `.gitignore` in history can do that; one committed later is not
+ * guarded.
  *
- * `info/exclude` lives in the COMMON dir, so the line hides the path in the
- * main checkout and in every worktree, on every branch. It is therefore
+ * `info/exclude` lives in the COMMON dir, so the line applies to the main
+ * checkout and to every worktree, on every branch. It is therefore
  * written only when the path is already ignored in the MAIN checkout (so it
  * can hide nothing of main's that is not hidden already); a path that is not
  * ignored there is never excluded. Idempotent and CRLF-tolerant; the shared

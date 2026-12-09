@@ -726,6 +726,111 @@ describe("symlink rules only link paths git ignores in the main checkout", () =>
     expect(r.out).toMatch(/'data' \(symlink\): commit \w+ tracks it/);
     mainIntact(main);
   });
+
+  /** Commit `.gitignore` content(s) on a new branch off `base` (which stays checked out in main); returns the short commit. */
+  function branchWithIgnore(main: string, base: string, branch: string, files: Record<string, string>) {
+    git(main, "checkout", "-q", "-b", branch);
+    createFileStructure(main, files);
+    git(main, "add", "-f", ...Object.keys(files));
+    git(main, "commit", "-qm", `${branch} ignore rules`);
+    const commit = git(main, "rev-parse", "--short", "HEAD");
+    git(main, "checkout", "-q", base);
+    return commit;
+  }
+
+  it("a branch whose .gitignore re-includes data/ (`!data/`) blocks linking it; checkout + add -A + reset --hard there: main intact", () => {
+    const { main, base, create, wtPath } = setup("negbr", linkRules, { ".gitignore": "data/\n" });
+    const negCommit = branchWithIgnore(main, base, "neg", { ".gitignore": "data/\n!data/\n" });
+    const files = { ...mainFiles, "data/sentinel.txt": "s", "data/sub/s2.txt": "s2" };
+    createFileStructure(main, files);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(fs.existsSync(path.join(wt, "data"))).toBe(false);
+    expect(r.out).toContain(`'data' (symlink): commit ${negCommit} has a version of '.gitignore' that can re-include it`);
+    git(wt, "checkout", "-q", "neg");
+    git(wt, "add", "-A");
+    git(wt, "reset", "--hard");
+    for (const [f, c] of Object.entries(files)) expect(read(path.join(main, f)), f).toBe(c);
+  });
+
+  it("a branch with a whitelist .gitignore (`*`, `!*/`, `!*.json`) blocks linking data; checkout + stash -u there: main intact", () => {
+    const { main, base, create, wtPath } = setup("wlbr", linkRules, { ".gitignore": "data/\n" });
+    const wlCommit = branchWithIgnore(main, base, "wl", { ".gitignore": "*\n!*/\n!*.json\n" });
+    createFileStructure(main, { ...mainFiles, "data/keep.json": "{}" });
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(fs.existsSync(path.join(wt, "data"))).toBe(false);
+    expect(r.out).toContain(`'data' (symlink): commit ${wlCommit} has a version of '.gitignore' that can re-include it`);
+    git(wt, "checkout", "-q", "wl");
+    git(wt, "stash", "-u");
+    expect(read(path.join(main, "data/keep.json"))).toBe("{}");
+    mainIntact(main);
+  });
+
+  it("a whitelist .gitignore that excludes data itself (`*`, `!*.json`) does not block; checkout + stash -u / add -A + reset --hard there: main intact", () => {
+    const { main, base, create, wtPath } = setup("wl2br", linkRules, { ".gitignore": "data/\n" });
+    branchWithIgnore(main, base, "wl2", { ".gitignore": "*\n!*.json\n" });
+    createFileStructure(main, { ...mainFiles, "data/keep.json": "{}" });
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(isLink(path.join(wt, "data"))).toBe(true);
+    git(wt, "checkout", "-q", "wl2");
+    git(wt, "stash", "-u");
+    git(wt, "add", "-A");
+    git(wt, "reset", "--hard");
+    expect(read(path.join(main, "data/keep.json"))).toBe("{}");
+    mainIntact(main);
+  });
+
+  it("a commit reachable only from the reflog whose .gitignore re-includes data blocks linking it", () => {
+    const { main, create, wtPath } = setup("negreflog", linkRules, { ".gitignore": "data/\n" });
+    fs.writeFileSync(path.join(main, ".gitignore"), "data/\n!data\n");
+    git(main, "commit", "-qam", "re-include data");
+    const sha = git(main, "rev-parse", "HEAD");
+    git(main, "reset", "-q", "--hard", "HEAD~1");
+    expect(git(main, "branch", "-a", "--contains", sha)).toBe("");
+    createFileStructure(main, mainFiles);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    expect(fs.existsSync(path.join(wtPath("feat"), "data"))).toBe(false);
+    expect(r.out).toContain(`'data' (symlink): commit ${sha.slice(0, 7)} has a version of '.gitignore' that can re-include it`);
+    mainIntact(main);
+  });
+
+  it("negations that cannot match the linked path (`!.env.example`, `!src/keep.txt`) do not block linking data", () => {
+    const { main, base, create, wtPath } = setup("negother", linkRules, { ".gitignore": "data/\n.env*\n!.env.example\n" });
+    branchWithIgnore(main, base, "other", { ".gitignore": "data/\nsrc/*\n!src/keep.txt\n!/datafile\n" });
+    createFileStructure(main, mainFiles);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(isLink(path.join(wt, "data"))).toBe(true);
+    git(wt, "checkout", "-q", "other");
+    git(wt, "add", "-A");
+    git(wt, "reset", "--hard");
+    git(wt, "checkout", "-q", "feat");
+    mainIntact(main);
+  });
+
+  it("a branch whose .suite/.gitignore re-includes verified/ blocks linking .suite/verified (data is still linked)", () => {
+    const { main, base, create, wtPath } = setup("negnested", linkRules, { ".gitignore": "data/\n.suite/verified/\n" });
+    const commit = branchWithIgnore(main, base, "nested", { ".suite/.gitignore": "!verified/\n" });
+    createFileStructure(main, mainFiles);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(fs.existsSync(path.join(wt, ".suite/verified"))).toBe(false);
+    expect(isLink(path.join(wt, "data"))).toBe(true);
+    expect(r.out).toContain(`'.suite/verified' (symlink): commit ${commit} has a version of '.suite/.gitignore' that can re-include it`);
+    git(wt, "checkout", "-q", "nested");
+    git(wt, "add", "-A");
+    git(wt, "reset", "--hard");
+    git(wt, "checkout", "-q", "feat");
+    mainIntact(main);
+  });
 });
 
 describe("remove refuses worktrees with initialised submodules unless --force", () => {

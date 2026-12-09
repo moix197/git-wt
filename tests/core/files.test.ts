@@ -149,7 +149,7 @@ describe("core/files", () => {
   });
 });
 
-import { ancestorTrackedAsNonDir, ensureLinkIgnored, escapeIgnorePattern, trackedInHistory } from "../../src/core/files.js";
+import { ancestorTrackedAsNonDir, ensureLinkIgnored, escapeIgnorePattern, gitignoreReincludes, trackedInHistory } from "../../src/core/files.js";
 
 describe("escapeIgnorePattern", () => {
   it("escapes comment/negation markers, glob characters, spaces and backslashes", () => {
@@ -206,7 +206,7 @@ describe("core/files directory symlink rules (real git)", () => {
       expect(fs.lstatSync(path.join(wt, rel)).isSymbolicLink()).toBe(true);
     }
     expect(fs.readFileSync(path.join(wt, "data/d.txt"), "utf-8")).toBe("d");
-    // Each created link gets its exact exclude line (ignored on every branch).
+    // Each created link gets its exact exclude line (ignored on other branches too).
     const sep = before === "" || before.endsWith("\n") ? "" : "\n";
     const after = `${before}${sep}/.suite/verified\n/data\n`;
     expect(readExclude()).toBe(after);
@@ -300,6 +300,90 @@ describe("core/files directory symlink rules (real git)", () => {
     expect(ancestorTrackedAsNonDir(wt, "a/b/c/d/verified")).toEqual({ ancestor: "a/b", commit: file });
     expect(ancestorTrackedAsNonDir(wt, "top")).toBeNull();
     expect(ancestorTrackedAsNonDir(path.join(wt, ".."), "a/b/c")).toBeUndefined();
+  });
+
+  it("gitignoreReincludes: only a .gitignore version whose negation can re-include the path itself blocks (any ref, reflog, stash -u, tag, merge, case)", () => {
+    repo.git("commit", "--allow-empty", "-m", "base");
+    const base = repo.git("rev-parse", "HEAD").trim();
+    /** A commit off base with `files` (path -> content) added, kept by `ref` (or by nothing but the object store when ref is ""). */
+    const commitWith = (ref: string, files: Record<string, string | Buffer>) => {
+      repo.git("read-tree", base);
+      for (const [p, content] of Object.entries(files)) {
+        const blob = execFileSync("git", ["-C", repo.repoRoot, "hash-object", "-w", "--stdin"], { input: content, encoding: "utf-8" }).trim();
+        repo.git("update-index", "--add", "--cacheinfo", `100644,${blob},${p}`);
+      }
+      const tree = repo.git("write-tree").trim();
+      const c = execFileSync("git", ["-C", repo.repoRoot, "commit-tree", tree, "-p", base, "-m", ref || "x"], { encoding: "utf-8" }).trim();
+      repo.git("read-tree", base);
+      if (ref) repo.git("update-ref", ref, c);
+      return c;
+    };
+    repo.git("worktree", "add", wt, "-b", "feat", base);
+    const check = (rel: string) => gitignoreReincludes(wt, rel);
+
+    // Harmless versions: no `!`, negations that cannot match data or .suite/verified, escaped or space-prefixed `!`, a
+    // whitelist that excludes data itself, `!` only under data (data stays excluded), a `!` in a comment.
+    commitWith("refs/heads/h1", { ".gitignore": "data/\n.env*\n!.env.example\nsrc/*\n!src/keep.txt\n" });
+    commitWith("refs/heads/h2", { ".gitignore": "\\!data\n !data\n# keep data!\n" });
+    commitWith("refs/heads/h3", { ".gitignore": "*\n!*.json\n!/data/x.json\n" });
+    commitWith("refs/heads/h4", { ".suite/.gitignore": "!other/\n", "data2/.gitignore": "!x\n" });
+    commitWith("refs/heads/h5", { ".gitignore": "!/datafile\n!/.suite/verified2\n!data/sub/\n" });
+    expect(check("data")).toBeNull();
+    expect(check(".suite/verified")).toBeNull();
+    expect(check("nothing/here/at/all")).toBeNull();
+
+    // Each of these alone blocks.
+    const blocking: [string, Record<string, string | Buffer>, string, string][] = [
+      ["refs/heads/neg", { ".gitignore": "data/\n!data/\n" }, "data", ".gitignore"],
+      ["refs/heads/wl", { ".gitignore": "*\n!*/\n!*.json\n" }, "data", ".gitignore"],
+      ["refs/tags/t", { ".gitignore": "!data\n" }, "data", ".gitignore"],
+      ["refs/heads/bom", { ".gitignore": Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("!data\r\n")]) }, "data", ".gitignore"],
+      ["refs/heads/glob", { ".gitignore": "!**/d*a\n" }, "data", ".gitignore"],
+      // An ancestor excluded by the same file does not hide the negation: in a commit that also has `!b/` in
+      // a/.gitignore, a/b is re-included and the root's `!a/b/c/` re-includes a/b/c. (Conservative at depth 2.)
+      ["refs/heads/shield3", { ".gitignore": "a/b/\n!a/b/c/\n" }, "a/b/c", ".gitignore"],
+      ["refs/heads/shield", { ".gitignore": ".suite/\n!.suite/verified/\n" }, ".suite/verified", ".gitignore"],
+      ["refs/heads/nested", { ".suite/.gitignore": "!verified\n" }, ".suite/verified", ".suite/.gitignore"],
+    ];
+    if (process.platform === "win32" || process.platform === "darwin") {
+      blocking.push(["refs/heads/upper", { ".SUITE/.GITIGNORE": "!Verified/\n" }, ".suite/verified", ".suite/.gitignore"]);
+    }
+    for (const [ref, files, rel, gitignore] of blocking) {
+      const c = commitWith(ref, files);
+      expect(check(rel), ref).toEqual({ gitignore, commit: c });
+      repo.git("update-ref", "-d", ref);
+      expect(check(rel), `${ref} deleted`).toBeNull();
+    }
+
+    // Only in a reflog: a commit reset away, an untracked .gitignore in a `stash -u`, a merge resolution.
+    createFileStructure(wt, { ".gitignore": "!data/\n" });
+    execFileSync("git", ["-C", wt, "add", ".gitignore"]);
+    execFileSync("git", ["-C", wt, "commit", "-qm", "neg"]);
+    const reset = execFileSync("git", ["-C", wt, "rev-parse", "HEAD"], { encoding: "utf-8" }).trim();
+    execFileSync("git", ["-C", wt, "reset", "-q", "--hard", "HEAD~1"]);
+    expect(check("data")).toEqual({ gitignore: ".gitignore", commit: reset });
+    execFileSync("git", ["-C", wt, "reflog", "expire", "--expire=now", "--all"]);
+    expect(check("data")).toBeNull();
+
+    createFileStructure(wt, { ".gitignore": "!data\n" });
+    execFileSync("git", ["-C", wt, "stash", "-u", "-q"]);
+    expect(check("data")).toMatchObject({ gitignore: ".gitignore" });
+    execFileSync("git", ["-C", wt, "stash", "drop", "-q"]);
+    expect(check("data")).toBeNull();
+
+    const x1 = commitWith("", { ".gitignore": "one\n" });
+    const x2 = commitWith("", { ".gitignore": "two\n" });
+    const evil = execFileSync("git", ["-C", repo.repoRoot, "hash-object", "-w", "--stdin"], { input: "!data\n", encoding: "utf-8" }).trim();
+    repo.git("read-tree", base);
+    repo.git("update-index", "--add", "--cacheinfo", `100644,${evil},.gitignore`);
+    const mtree = repo.git("write-tree").trim();
+    repo.git("read-tree", base);
+    const merge = execFileSync("git", ["-C", repo.repoRoot, "commit-tree", mtree, "-p", x1, "-p", x2, "-m", "evil merge"], { encoding: "utf-8" }).trim();
+    repo.git("update-ref", "refs/heads/merged", merge);
+    expect(check("data")).toEqual({ gitignore: ".gitignore", commit: merge });
+
+    expect(check(".suite/verified")).toBeNull();
+    expect(gitignoreReincludes(path.join(wt, ".."), "data")).toBeUndefined();
   });
 
   it("a link whose exclude update throws is removed again (unlink only) and the rule is skipped with a warning", () => {
