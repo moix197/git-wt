@@ -1,13 +1,22 @@
 import { Command } from "commander";
 import { listWorktrees, loadMeta } from "../core/worktree.js";
 import { loadPortStore } from "../core/ports.js";
+import { loadConfig, getRepoRoot } from "../core/config.js";
+import { DEFAULT_CONFIG } from "../constants.js";
+import type { PortsConfig } from "../types.js";
 
 export const listCommand = new Command("list")
   .description("List all worktrees with metadata")
   .action(() => {
     const worktrees = listWorktrees();
     const meta = loadMeta();
-    const ports = loadPortStore();
+    let portsConfig: PortsConfig;
+    try {
+      portsConfig = loadConfig(getRepoRoot()).ports;
+    } catch {
+      portsConfig = DEFAULT_CONFIG.ports; // main checkout not locatable: show defaults
+    }
+    const ports = portsConfig.enabled ? loadPortStore() : { allocations: {} as Record<string, { offset: number }> };
 
     if (worktrees.length === 0) {
       console.log("No worktrees found.");
@@ -28,7 +37,9 @@ export const listCommand = new Command("list")
       const wtMeta = wt.branch ? meta.worktrees[wt.branch] : undefined;
       const portInfo = wt.branch ? ports.allocations[wt.branch] : undefined;
 
-      const portDisplay = portInfo ? String(3000 + portInfo.offset * 100) : "-";
+      const portDisplay = portInfo
+        ? String(portsConfig.basePort + portInfo.offset * portsConfig.increment)
+        : "-";
       const fromDisplay = wtMeta ? `${wtMeta.from} (${wtMeta.location})` : "-";
 
       console.log(

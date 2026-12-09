@@ -1,6 +1,7 @@
 import { Command } from "commander";
 import { exec } from "../platform/shell.js";
-import { getWorktreeMeta, listWorktrees } from "../core/worktree.js";
+import { getDirtyEntries, getWorktreeMeta, listWorktrees, verifyWorktreeRoot } from "../core/worktree.js";
+import { isPathInside } from "../core/config.js";
 
 export const mergeCommand = new Command("merge")
   .description("Merge a worktree branch back into its source branch")
@@ -43,10 +44,15 @@ export const mergeCommand = new Command("merge")
       process.exit(1);
     }
 
-    // Check for uncommitted changes in the feature worktree
+    // Check for uncommitted changes in the feature worktree. Content under
+    // shared links (junctions/symlinks) belongs to their targets, not this branch.
+    const unverifiable = verifyWorktreeRoot(featureWt.path);
+    if (unverifiable) {
+      console.error(`Error: ${unverifiable}.`);
+      process.exit(1);
+    }
     try {
-      const status = exec("git", ["-C", featureWt.path, "status", "--porcelain"]);
-      if (status.length > 0) {
+      if (getDirtyEntries(featureWt.path).length > 0) {
         console.error(
           `Error: Worktree '${branch}' has uncommitted changes. Commit or stash them first.`,
         );
@@ -116,6 +122,16 @@ export const mergeCommand = new Command("merge")
 
     // Optionally remove the worktree (and the now-merged branch)
     if (opts.remove) {
+      // The worktree cannot be deleted while we are inside it (Windows keeps it
+      // busy). The merge stands; removal is skipped deliberately, not an error.
+      if (isPathInside(process.cwd(), featureWt.path)) {
+        console.log(
+          `\nSkipped removing the worktree: the current directory is inside it.\n` +
+            `The merge is complete. To remove it, run from the main checkout (${targetWt.path}):\n` +
+            `  git-wt remove ${branch} --delete-branch`,
+        );
+        return;
+      }
       // Checks still apply (worktree must be clean and merged into the target).
       const { performRemove } = await import("./remove.js");
       await performRemove(branch, { yes: true, deleteBranch: true, base: target });
