@@ -14,6 +14,7 @@ import {
   findAdminDir,
   hasRemoveMarker,
   writeRemoveMarker,
+  clearRemoveMarker,
   type WorktreeIdentity,
 } from "../core/worktree.js";
 import { deallocatePort } from "../core/ports.js";
@@ -163,8 +164,27 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
   }
 
   const resumeCmd = `git-wt remove ${branch} --force${opts.deleteBranch ? " --delete-branch" : ""}`;
+  const rerunCmd =
+    `git-wt remove ${branch}${opts.force ? " --force" : opts.yes ? " --yes" : ""}` +
+    `${opts.deleteBranch ? " --delete-branch" : ""}`;
   // An earlier `remove` of THIS entry passed its checks and was interrupted.
-  const resuming = !pathIsLink && identity.kind !== "missing" && hasRemoveMarker(adminDir);
+  // The marker only vouches for remains git can no longer describe (no
+  // usable .git). While the worktree is intact its contents can be checked,
+  // and may have changed since (new work, or a `git worktree move` that
+  // carried the marker along): the normal checks run, and the stale marker is
+  // dropped so it can never bless some later directory at this path.
+  let resuming = false;
+  if (!pathIsLink && hasRemoveMarker(adminDir)) {
+    if (identity.kind === "no-git") {
+      resuming = true;
+    } else if (identity.kind === "ok") {
+      try {
+        clearRemoveMarker(identity.adminDir, commonDir);
+      } catch (err) {
+        fail([`Error: could not clear the stale removal marker of '${branch}' (${(err as Error).message}). Nothing was removed.`]);
+      }
+    }
+  }
 
   // A directory with no .git at all may be anything (a clone's leftovers, an
   // unrelated directory created at that path): it is only ever deleted to
@@ -302,9 +322,11 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
         `  ${e.code ? `${e.code}: ` : ""}${e.message}`,
         `Part of the worktree may already be deleted. Linked directories (junctions/symlinks) are only`,
         `ever unlinked, never followed, so their targets are untouched.`,
-        `Close whatever is using the directory (editor, terminal, dev server) and re-run:`,
-        `  ${resumeCmd}`,
-        `Re-running is safe: the safety checks already passed before anything was deleted.`,
+        `Close whatever is using the directory (editor, terminal, dev server), then re-run the same command:`,
+        `  ${rerunCmd}`,
+        `It checks the worktree again. If it is refused as having uncommitted changes because this removal`,
+        `was interrupted part-way (files it had already deleted show as deleted), check the list it prints:`,
+        `--force discards whatever is left in the worktree, including anything added since.`,
       ]);
     }
   }
@@ -324,7 +346,7 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
       `Error: worktree '${branch}' was not fully removed:` +
         (dirLeft ? `\n  - directory still exists: ${wt.path}` : "") +
         (regLeft ? `\n  - git still lists it (see 'git worktree list')` : ""),
-      `Re-running '${resumeCmd}' is safe.`,
+      `Re-run '${rerunCmd}' to finish; it checks what is left again before deleting anything.`,
     ]);
   }
 

@@ -307,8 +307,9 @@ function isLinkEntry(p: string): boolean {
 /**
  * Marker written into a worktree's admin dir by `remove` once every safety
  * check has passed, just before it starts deleting. It goes away with the
- * registration on success; while it exists, a re-run may finish deleting a
- * directory that no longer looks like a worktree (no `.git`, files missing).
+ * registration on success. It is honoured only for remains git can no longer
+ * read (no usable `.git`): then `remove --force` may finish deleting them.
+ * While the worktree is still intact, `remove` ignores and clears it.
  */
 export const REMOVE_MARKER = "gitwt-removing";
 
@@ -316,12 +317,25 @@ export function hasRemoveMarker(adminDir: string | undefined): boolean {
   return !!adminDir && fs.existsSync(path.join(adminDir, REMOVE_MARKER));
 }
 
-export function writeRemoveMarker(adminDir: string, commonDir: string, worktreePath: string): void {
+function assertAdminDir(adminDir: string, commonDir: string): void {
   const worktreesDir = path.join(commonDir, "worktrees");
   if (fs.lstatSync(adminDir).isSymbolicLink() || !samePath(path.dirname(adminDir), worktreesDir)) {
     throw new Error(`${adminDir} is not a worktree admin dir inside ${worktreesDir}`);
   }
+}
+
+export function writeRemoveMarker(adminDir: string, commonDir: string, worktreePath: string): void {
+  assertAdminDir(adminDir, commonDir);
   fs.writeFileSync(path.join(adminDir, REMOVE_MARKER), `${worktreePath}\n`, "utf-8");
+}
+
+/**
+ * Drop a marker that no longer applies: the worktree at its path is intact
+ * (git can read it), so a re-run gets the normal checks instead.
+ */
+export function clearRemoveMarker(adminDir: string, commonDir: string): void {
+  assertAdminDir(adminDir, commonDir);
+  fs.rmSync(path.join(adminDir, REMOVE_MARKER), { force: true });
 }
 
 // --- Metadata store (lives in main worktree's .git/) ---

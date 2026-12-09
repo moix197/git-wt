@@ -583,21 +583,77 @@ describe("remove --force only resumes its own interrupted removal", () => {
     expect(registered()).not.toContain("repo--feat");
   });
 
-  it("an interrupted removal that left .git in place resumes via the marker, not 'dirty'", () => {
+  it("a marker on an intact worktree (.git readable) is ignored and cleared: the normal checks run", () => {
     const { main, create, wtPath, registered } = setup("resume2", { files: [] }, { "a.txt": "a", "b.txt": "b" });
     expect(create("feat").code).toBe(0);
     const wt = wtPath("feat");
+    const marker = path.join(adminOf(main, "repo--feat"), MARKER);
     fs.rmSync(path.join(wt, "a.txt"));
-    fs.writeFileSync(path.join(adminOf(main, "repo--feat"), MARKER), wt);
+    fs.writeFileSync(path.join(wt, "uncommitted.txt"), "new work");
+    fs.writeFileSync(marker, wt);
     const y = run(main, "remove", "feat", "--yes");
     expect(y.code).not.toBe(0);
-    expect(y.out).toMatch(/interrupted/i);
-    expect(y.out).toContain("git-wt remove feat --force");
+    expect(y.out).toContain("uncommitted.txt");
+    expect(y.out).toContain("a.txt");
+    expect(y.out).not.toMatch(/interrupted/i);
+    expect(read(path.join(wt, "uncommitted.txt"))).toBe("new work");
+    expect(fs.existsSync(marker)).toBe(false);
+    // --force means what it always means
     const f = run(main, "remove", "feat", "--force");
     expect(f.code, f.out).toBe(0);
     expect(fs.existsSync(wt)).toBe(false);
     expect(registered()).not.toContain("repo--feat");
   });
+
+  it("a stale marker cleared on an intact worktree cannot later bless a .git-less directory there", () => {
+    const { main, create, wtPath } = setup("stale", { files: [] });
+    expect(create("feat").code).toBe(0);
+    const wt = wtPath("feat");
+    fs.writeFileSync(path.join(wt, "dirty.txt"), "x");
+    fs.writeFileSync(path.join(adminOf(main, "repo--feat"), MARKER), wt);
+    expect(run(main, "remove", "feat", "--yes").code).not.toBe(0);
+    fs.rmSync(path.join(wt, ".git"));
+    const f = run(main, "remove", "feat", "--force");
+    expect(f.code, f.out).not.toBe(0);
+    expect(f.out).toMatch(/not recognisably/i);
+    expect(read(path.join(wt, "dirty.txt"))).toBe("x");
+  });
+
+  it.runIf(process.platform === "win32")(
+    "after an EBUSY failure that left .git intact, new uncommitted work is refused, not discarded",
+    async () => {
+      const { main, create, wtPath, registered } = setup("busy", { files: [] }, { ".gitignore": "node_modules/\n" });
+      expect(create("feat").code).toBe(0);
+      const wt = wtPath("feat");
+      const held = path.join(wt, "node_modules", "x");
+      fs.mkdirSync(held, { recursive: true });
+      const holder = spawn("node", ["-e", "setTimeout(() => {}, 60000)"], { cwd: held, stdio: "ignore" });
+      await new Promise((r) => holder.once("spawn", r));
+      let first: { code: number | null; out: string };
+      try {
+        first = run(main, "remove", "feat", "--yes");
+      } finally {
+        holder.kill();
+        await new Promise((r) => holder.once("exit", r));
+      }
+      expect(first.code, first.out).not.toBe(0);
+      expect(first.out).toMatch(/EBUSY|EPERM/);
+      expect(first.out).not.toMatch(/Re-running is safe/i);
+      expect(first.out).toMatch(/--force discards/);
+      expect(fs.existsSync(path.join(wt, ".git"))).toBe(true);
+
+      fs.writeFileSync(path.join(wt, "uncommitted.txt"), "new work");
+      const y = run(main, "remove", "feat", "--yes");
+      expect(y.code, y.out).not.toBe(0);
+      expect(y.out).toContain("uncommitted.txt");
+      expect(read(path.join(wt, "uncommitted.txt"))).toBe("new work");
+
+      const f = run(main, "remove", "feat", "--force");
+      expect(f.code, f.out).toBe(0);
+      expect(fs.existsSync(wt)).toBe(false);
+      expect(registered()).not.toContain("repo--feat");
+    },
+  );
 
   it("a successful remove leaves no marker behind and a refused one writes none", () => {
     const { main, create, wtPath } = setup("nomark", { files: [] });
