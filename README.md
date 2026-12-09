@@ -83,12 +83,20 @@ git-wt merge my-feature --remove
 
 Safely remove a worktree. It **refuses** (exit code 1, nothing deleted) when:
 
-- the worktree has uncommitted changes, including untracked files (shared symlinked/junctioned directories do not count), or
+- the worktree has uncommitted changes, including untracked files (anything inside a symlinked/junctioned directory does not count: it belongs to the link target, which is never touched),
+- git does not resolve the worktree directory to itself (for example its `.git` file is missing or broken), so its changes cannot be checked,
+- the worktree is locked (`git worktree lock`), or
 - the branch has commits that are not merged into its base branch.
 
-The base is the `--from` ref recorded at create time (`git config branch.<name>.gitwt-base`). For worktrees created before that existed it falls back to the stored metadata, then the config `baseBranch`, then `origin/HEAD`, then `main`/`master`. A branch with no new commits counts as merged. `--force` bypasses both checks.
+`--force` overrides those checks. It never overrides these, which always refuse: removing the main worktree (the repository's own checkout, also inside a submodule or with a separate git dir), or any directory that contains the repository's git directory.
 
-Removal order: every `node_modules` (root and nested) is deleted directly, remaining junctions/symlinks are unlinked (never followed; a link target is never deleted or emptied), then the directory and the git worktree registration are removed. Runs any configured `preRemove` hooks first.
+**What gets deleted:** everything in the worktree directory, **including gitignored files** such as build output, caches or a copied `.env`. Ignored files are not counted as "uncommitted changes", so `remove --yes` deletes them without asking; keep anything you need outside the worktree or in a linked directory. Linked directories (junctions/symlinks created by `symlink` rules, or your own) are only **unlinked**: their targets and contents are never deleted.
+
+The base is the `--from` ref recorded at create time (`git config branch.<name>.gitwt-base`). For worktrees created before that existed it falls back to the stored metadata, then the config `baseBranch`, then `origin/HEAD`, then `main`/`master`. A branch with no new commits counts as merged. `--force` bypasses the overridable checks.
+
+Removal order: every `node_modules` (root and nested) is deleted directly, remaining junctions/symlinks are unlinked (never followed; a link target is never deleted or emptied), then the directory and the git worktree registration are removed. Runs any configured `preRemove` hooks first. Success is reported only after checking that both the directory and the registration are gone.
+
+If deletion fails part-way (on Windows typically `EBUSY`/`EPERM` because an editor, terminal or dev server holds a file or directory), `remove` exits 1 with the error and no stack trace. Part of the worktree may already be gone; link targets are untouched. Close the program holding it and re-run `git-wt remove <branch> --force`: re-running is safe, since the safety checks passed before anything was deleted.
 
 ```bash
 # Interactive confirmation (only when stdin is a TTY)
@@ -106,9 +114,9 @@ git-wt remove my-feature --delete-branch
 
 If stdin is not a TTY (CI, scripts, Claude Code sessions) the prompt is skipped automatically, as with `--yes`. Running `remove` from inside the worktree being removed is refused with an error (the directory is in use, notably on Windows); run it from the main checkout or any other directory.
 
-`git-wt merge --remove` removes the worktree (and branch) after a successful merge; the clean/merged checks still apply. `merge` itself never prompts.
+`git-wt merge --remove` removes the worktree (and branch) after a successful merge; the clean/merged checks still apply. `merge` itself never prompts. If you run it from inside the feature worktree, the merge still happens and exits 0, but removal is skipped with a message telling you to run `git-wt remove <branch> --delete-branch` from the main checkout.
 
-All commands work from the main checkout, from a linked worktree, or from any subdirectory of either. Config, file-rule sources and `worktreeDir` are always resolved relative to the main checkout.
+All commands work from the main checkout, from a linked worktree, or from any subdirectory of either. Config, file-rule sources and `worktreeDir` are always resolved relative to the main checkout, which is also located correctly inside a submodule. Exceptions: bare repositories are not supported, and with `git init --separate-git-dir` the main checkout cannot be located from a linked worktree, so run `create`/`remove` from the main checkout there.
 
 ### `git-wt install-hooks`
 
@@ -146,9 +154,12 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
   // (no merging) - the defaults also symlink CLAUDE.md and .claude.
   // Use [] for no rules. A "symlink" rule on a directory (e.g. "data" or the
   // nested ".suite/verified") creates a junction (Windows) / symlink to the
-  // main checkout's directory, creating parent dirs as needed. If git would
-  // show the link as untracked, it is added to the repo's shared
-  // info/exclude (common dir, so it applies to all worktrees).
+  // main checkout's directory, creating parent dirs as needed. Gitignore the
+  // directory (e.g. "data/") to keep the link out of `git status`. Only if the
+  // path is ignored in the main checkout but git still shows the link as
+  // untracked in the worktree is an exact `/path` entry added to the shared
+  // info/exclude. Paths you have not ignored are never excluded; their
+  // links show in `git status` but do not block `remove`.
   "files": [
     { "pattern": ".env", "strategy": "copy" },
     { "pattern": ".env.*", "strategy": "copy" },
@@ -159,7 +170,8 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
   // Fallback base branch for `remove`'s merged check (worktrees without a recorded base)
   "baseBranch": "main",
 
-  // Port auto-assignment. Use "ports": false (or { "enabled": false }) to disable entirely.
+  // Port auto-assignment. Use "ports": false (or { "enabled": false }) to disable entirely:
+  // no .env rewriting, `list` shows no ports and `remove` leaves the ports file alone.
   "ports": {
     "enabled": true,
     "basePort": 3000,
