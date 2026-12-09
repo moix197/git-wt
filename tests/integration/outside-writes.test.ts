@@ -295,6 +295,58 @@ function shortPath(p: string): string {
   ).trim();
 }
 
+describe("merge only ever acts on the target's own checkout", () => {
+  function devSetup(name: string) {
+    const s = setup(name, { worktreeDir: ".worktrees/{branch}", files: [] }, { ".gitignore": ".worktrees/\n" });
+    expect(s.create("develop").code).toBe(0);
+    const dev = path.join(s.main, ".worktrees", "develop");
+    const c = run(s.main, "create", "feat", "--from", "develop", "--local");
+    expect(c.code, c.out).toBe(0);
+    const feat = path.join(s.main, ".worktrees", "feat");
+    fs.writeFileSync(path.join(feat, "feature.txt"), "f");
+    git(feat, "add", "feature.txt");
+    git(feat, "commit", "-qm", "feature");
+    return { ...s, dev, feat };
+  }
+
+  it("a target worktree with no .git is refused; main and develop do not move", () => {
+    const { main, base, dev } = devSetup("mtgt");
+    const mainHead = git(main, "rev-parse", base);
+    const devHead = git(main, "rev-parse", "develop");
+    fs.rmSync(path.join(dev, ".git"));
+    const r = run(main, "merge", "feat");
+    expect(r.code, r.out).not.toBe(0);
+    expect(r.out).not.toMatch(/Successfully merged/);
+    expect(git(main, "rev-parse", base)).toBe(mainHead);
+    expect(git(main, "rev-parse", "develop")).toBe(devHead);
+    expect(fs.existsSync(path.join(main, "feature.txt"))).toBe(false);
+  });
+
+  it("a foreign clone at the target path is refused, --pull included", () => {
+    const { main, dev } = devSetup("mclone");
+    fs.rmSync(dev, { recursive: true, force: true });
+    git(path.dirname(main), "clone", "-q", main, dev);
+    git(dev, "checkout", "-q", "-b", "develop");
+    const head = git(dev, "rev-parse", "HEAD");
+    for (const extra of [[], ["--pull"]]) {
+      const r = run(main, "merge", "feat", ...extra);
+      expect(r.code, r.out).not.toBe(0);
+      expect(r.out).toMatch(/not this worktree/i);
+    }
+    expect(git(dev, "rev-parse", "HEAD")).toBe(head);
+    expect(git(dev, "reflog").split("\n")).toHaveLength(2); // clone + checkout, nothing pulled or merged
+  });
+
+  it("a healthy target worktree still works: develop is fast-forwarded", () => {
+    const { main, base, dev, feat } = devSetup("mok");
+    const mainHead = git(main, "rev-parse", base);
+    const r = run(main, "merge", "feat");
+    expect(r.code, r.out).toBe(0);
+    expect(git(dev, "rev-parse", "HEAD")).toBe(git(feat, "rev-parse", "HEAD"));
+    expect(git(main, "rev-parse", base)).toBe(mainHead);
+  });
+});
+
 describe("remove never deletes another worktree's directory through a link", () => {
   function linkSetup(name: string) {
     const s = setup(name, { files: [{ pattern: ".env", strategy: "copy" }] }, { ".gitignore": ".env\n" });

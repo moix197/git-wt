@@ -1,7 +1,34 @@
 import { Command } from "commander";
 import { exec } from "../platform/shell.js";
 import { foreignMessage, getDirtyEntries, getWorktreeMeta, inspectWorktree, listWorktrees } from "../core/worktree.js";
-import { isPathInside } from "../core/config.js";
+import { getCommonDir, getRepoRoot, isPathInside, samePath } from "../core/config.js";
+
+/**
+ * Why `dir` is not, right now, a checkout of this repository with `branch`
+ * checked out (null if it is). `git -C <dir>` walks up to a parent repository
+ * when <dir> has no usable .git, so every git command that changes something
+ * in a checkout is preceded by this check.
+ */
+export function checkoutProblem(dir: string, branch: string, commonDir: string): string | null {
+  let common: string, top: string;
+  try {
+    [common, top] = exec("git", [
+      "-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel",
+    ]).split(/\r?\n/);
+  } catch {
+    return `git cannot use ${dir} as a checkout`;
+  }
+  if (!common || !samePath(common, commonDir)) return `${dir} belongs to another repository (${common})`;
+  if (!top || !samePath(top, dir)) return `git resolves ${dir} to ${top}`;
+  let head = "";
+  try {
+    head = exec("git", ["-C", dir, "symbolic-ref", "--short", "HEAD"]);
+  } catch {
+    return `${dir} has no branch checked out (detached HEAD)`;
+  }
+  if (head !== branch) return `${dir} has '${head}' checked out, not '${branch}'`;
+  return null;
+}
 
 export const mergeCommand = new Command("merge")
   .description("Merge a worktree branch back into its source branch")
@@ -35,7 +62,8 @@ export const mergeCommand = new Command("merge")
       process.exit(1);
     }
 
-    const targetWt = worktrees.find((w) => w.branch === target);
+    const targetIndex = worktrees.findIndex((w) => w.branch === target);
+    const targetWt = worktrees[targetIndex];
     if (!targetWt) {
       console.error(
         `Error: Target branch '${target}' is not checked out in any worktree.\n` +
@@ -60,6 +88,42 @@ export const mergeCommand = new Command("merge")
       );
       process.exit(1);
     }
+
+    // The target is changed too (pull, fast-forward): it must be the main
+    // checkout or pass the same identity check as the feature worktree.
+    const commonDir = getCommonDir();
+    let targetDir = targetWt.path;
+    if (targetIndex === 0) {
+      try {
+        targetDir = getRepoRoot(); // the listed path can be the git dir (submodules)
+      } catch {
+        // cannot locate it from here: verified below like any other path
+      }
+    } else {
+      const targetId = inspectWorktree(targetWt.path, commonDir);
+      if (targetId.kind === "foreign") {
+        console.error(foreignMessage(target, targetWt.path, targetId.detail));
+        process.exit(1);
+      }
+      if (targetId.kind !== "ok") {
+        console.error(
+          `Error: the worktree of the target '${target}' at ${targetWt.path} cannot be used: ` +
+            (targetId.kind === "missing" ? "it does not exist" : targetId.detail) +
+            `.\nNothing was merged or changed.`,
+        );
+        process.exit(1);
+      }
+    }
+    const verify = (dir: string, br: string, what: string) => {
+      const problem = checkoutProblem(dir, br, commonDir);
+      if (problem) {
+        console.error(`Error: refusing to touch the ${what} checkout: ${problem}.\nNothing (further) was changed there.`);
+        process.exit(1);
+      }
+    };
+    verify(targetDir, target, `target '${target}'`);
+    verify(featureWt.path, branch, `'${branch}'`);
+
     try {
       if (getDirtyEntries(featureWt.path).length > 0) {
         console.error(
@@ -75,7 +139,8 @@ export const mergeCommand = new Command("merge")
     if (opts.pull) {
       console.log(`Pulling latest '${target}' from origin...`);
       try {
-        exec("git", ["-C", targetWt.path, "pull", "--ff-only"]);
+        verify(targetDir, target, `target '${target}'`);
+        exec("git", ["-C", targetDir, "pull", "--ff-only"]);
       } catch {
         console.error(
           `Error: Failed to pull '${target}' from origin. Resolve any issues and try again.`,
@@ -88,6 +153,7 @@ export const mergeCommand = new Command("merge")
     // This ensures any conflicts are resolved in the worktree where the user works.
     console.log(`Merging '${target}' into '${branch}' (in worktree)...`);
     try {
+      verify(featureWt.path, branch, `'${branch}'`);
       const mergeOutput = exec("git", ["-C", featureWt.path, "merge", target]);
       if (mergeOutput) console.log(mergeOutput);
     } catch {
@@ -117,8 +183,9 @@ export const mergeCommand = new Command("merge")
     // we don't need to `checkout` (which would fail if target is checked out
     // in a different worktree than where git-wt was invoked).
     console.log(`Fast-forwarding '${target}' to include '${branch}'...`);
+    verify(targetDir, target, `target '${target}'`);
     try {
-      exec("git", ["-C", targetWt.path, "merge", "--ff-only", branch]);
+      exec("git", ["-C", targetDir, "merge", "--ff-only", branch]);
       console.log(`Successfully merged '${branch}' into '${target}'.`);
     } catch {
       console.error(
@@ -136,7 +203,7 @@ export const mergeCommand = new Command("merge")
       if (isPathInside(process.cwd(), featureWt.path)) {
         console.log(
           `\nSkipped removing the worktree: the current directory is inside it.\n` +
-            `The merge is complete. To remove it, run from the main checkout (${targetWt.path}):\n` +
+            `The merge is complete. To remove it, run from the main checkout (${targetDir}):\n` +
             `  git-wt remove ${branch} --delete-branch`,
         );
         return;
