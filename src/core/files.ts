@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { safeSymlink } from "../platform/fs.js";
+import { exec } from "../platform/shell.js";
 import type { FileRule } from "../types.js";
 
 /**
@@ -94,7 +95,54 @@ export function applyFileRules(
         }
       } else if (rule.strategy === "symlink") {
         safeSymlink(source, dest);
+        if (fs.statSync(source).isDirectory()) {
+          ensureLinkIgnored(worktreePath, relPath);
+        }
       }
     }
   }
+}
+
+/**
+ * Make sure a directory link created in the worktree does not show up as
+ * untracked. An ignore rule with a trailing slash (`data/`) only matches
+ * directories and git may see a junction/symlink as a non-directory. If git
+ * does not already ignore (or track) the path, append `/<path>` to the shared
+ * `info/exclude` (it lives in the common dir, so it applies to ALL worktrees).
+ * Idempotent. Returns true if the exclude file was modified.
+ */
+export function ensureLinkIgnored(worktreePath: string, relPath: string): boolean {
+  const rel = relPath.split(path.sep).join("/");
+  const git = (args: string[]) => exec("git", ["-C", worktreePath, ...args]);
+
+  try {
+    git(["check-ignore", "-q", "--", rel]);
+    return false; // already ignored
+  } catch {
+    // exit 1 = not ignored; fall through
+  }
+  try {
+    if (git(["ls-files", "--", rel])) return false; // tracked: not an untracked problem
+  } catch {
+    // ignore
+  }
+
+  let excludeFile: string;
+  try {
+    excludeFile = path.resolve(
+      worktreePath,
+      git(["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]),
+    );
+  } catch {
+    return false;
+  }
+
+  const line = `/${rel}`;
+  const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, "utf-8") : "";
+  if (existing.split(/\r?\n/).includes(line)) return false;
+
+  fs.mkdirSync(path.dirname(excludeFile), { recursive: true });
+  const sep = existing.length === 0 || existing.endsWith("\n") ? "" : "\n";
+  fs.writeFileSync(excludeFile, `${existing}${sep}${line}\n`, "utf-8");
+  return true;
 }

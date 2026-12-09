@@ -124,3 +124,52 @@ describe("core/files", () => {
     });
   });
 });
+
+import { execFileSync } from "node:child_process";
+import { ensureLinkIgnored } from "../../src/core/files.js";
+import { createMockGitRepo } from "../helpers/mock-git.js";
+
+describe("core/files directory symlink rules (real git)", () => {
+  it("links a nested gitignored dir, creating parents; status stays clean; exclude fallback is idempotent", () => {
+    const repo = createMockGitRepo("files-link-");
+    const wt = path.join(repo.root, "..", path.basename(repo.root) + "--wt");
+    try {
+      createFileStructure(repo.repoRoot, { ".gitignore": ".suite/verified/\ndata/\n" });
+      repo.git("add", ".");
+      repo.git("commit", "-m", "ignore");
+      createFileStructure(repo.repoRoot, {
+        ".suite/verified/v.txt": "v",
+        "data/d.txt": "d",
+        "shared/s.txt": "not-ignored",
+      });
+      repo.git("worktree", "add", wt, "-b", "feat");
+      applyFileRules(
+        [
+          { pattern: ".suite/verified", strategy: "symlink" },
+          { pattern: "data", strategy: "symlink" },
+          { pattern: "shared", strategy: "symlink" },
+        ],
+        repo.repoRoot,
+        wt,
+      );
+      for (const rel of [".suite/verified", "data", "shared"]) {
+        expect(fs.lstatSync(path.join(wt, rel)).isSymbolicLink()).toBe(true);
+      }
+      expect(fs.readFileSync(path.join(wt, "data/d.txt"), "utf-8")).toBe("d");
+      const status = execFileSync("git", ["-C", wt, "status", "--porcelain"], { encoding: "utf-8" });
+      expect(status.trim()).toBe("");
+
+      // `shared` was NOT gitignored, so the exclude fallback must have fired exactly once
+      const exclude = fs.readFileSync(path.join(repo.repoRoot, ".git/info/exclude"), "utf-8");
+      expect(exclude.split("\n").filter((l) => l === "/shared")).toHaveLength(1);
+      expect(exclude).not.toContain("/data");
+      expect(ensureLinkIgnored(wt, "shared")).toBe(false); // idempotent
+      const again = fs.readFileSync(path.join(repo.repoRoot, ".git/info/exclude"), "utf-8");
+      expect(again).toBe(exclude);
+    } finally {
+      try { repo.git("worktree", "remove", "--force", wt); } catch { /* ignore */ }
+      fs.rmSync(wt, { recursive: true, force: true });
+      repo.cleanup();
+    }
+  });
+});
