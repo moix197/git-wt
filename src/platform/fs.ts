@@ -14,49 +14,99 @@ export function isJunction(targetPath: string): boolean {
   }
 }
 
+function isLink(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Find every `node_modules` directory under `dir` (root and nested workspace
+ * packages). Never descends into links, into `.git`, or into node_modules itself.
+ */
+export function findNodeModules(dir: string): string[] {
+  const found: string[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return found;
+  }
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.name === "node_modules") {
+      found.push(fullPath);
+    } else if (entry.name !== ".git" && entry.isDirectory() && !isLink(fullPath)) {
+      found.push(...findNodeModules(fullPath));
+    }
+  }
+  return found;
+}
+
+/**
+ * Delete all node_modules directories directly with fs.rmSync (no per-entry
+ * walk). If a node_modules is itself a link, only the link is removed.
+ * fs.rmSync unlinks junctions/symlinks inside the tree without following them
+ * (verified by tests/platform/fs.test.ts).
+ */
+export function removeNodeModules(dir: string): void {
+  for (const nm of findNodeModules(dir)) {
+    if (isLink(nm)) {
+      fs.unlinkSync(nm);
+    } else {
+      fs.rmSync(nm, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+}
+
 /**
  * Walk a directory and unlink all junctions/symlinks before recursive delete.
- * This prevents NTFS junctions from causing data loss when the parent dir
- * is recursively deleted (rmdir /S follows junctions and deletes real data).
+ * Never descends into a link (its target is not ours to touch) nor into
+ * node_modules (handled separately by removeNodeModules).
  */
 export function removeSymlinksFirst(dir: string): void {
-  if (!fs.existsSync(dir)) return;
-
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
 
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
-
-    if (entry.isSymbolicLink()) {
+    // lstat (not Dirent) is authoritative: junctions may look like directories.
+    if (isLink(fullPath)) {
       fs.unlinkSync(fullPath);
-    } else if (entry.isDirectory()) {
-      // Check if it's a junction (Windows reports junctions as directories, not symlinks,
-      // via withFileTypes — but lstat reveals the truth)
-      try {
-        const stats = fs.lstatSync(fullPath);
-        if (stats.isSymbolicLink()) {
-          fs.unlinkSync(fullPath);
-          continue;
-        }
-      } catch {
-        // If lstat fails, skip
-        continue;
-      }
-      // Recurse into real directories
+    } else if (entry.isDirectory() && entry.name !== "node_modules") {
       removeSymlinksFirst(fullPath);
     }
   }
 }
 
 /**
- * Safely remove a directory: unlink all junctions/symlinks first,
- * then perform recursive delete.
+ * Safely remove a directory, in this order:
+ *  1. rmSync every node_modules (root + nested) directly
+ *  2. unlink remaining junctions/symlinks (never following them)
+ *  3. remove the directory itself
+ * A link target is never deleted or emptied.
  */
 export function safeRemoveDir(dir: string): void {
-  if (!fs.existsSync(dir)) return;
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(dir);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink()) {
+    fs.unlinkSync(dir);
+    return;
+  }
 
+  removeNodeModules(dir);
   removeSymlinksFirst(dir);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 }
 
 /**
