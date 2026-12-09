@@ -5,8 +5,10 @@ Cross-platform Git worktree manager for monorepos. Handles `.env` files, port al
 ## Installation
 
 ```bash
-npm install -g git-wt
+npm install -g @cl_moises/git-wt
 ```
+
+The package is `@cl_moises/git-wt`; the installed binary is `git-wt`.
 
 ## Quick Start
 
@@ -77,22 +79,36 @@ git-wt merge my-feature --into main
 git-wt merge my-feature --remove
 ```
 
-### `git-wt remove <branch> [--force] [--delete-branch]`
+### `git-wt remove <branch> [--force] [-y|--yes] [--delete-branch]`
 
-Safely remove a worktree. Unlinks all junctions/symlinks before recursive delete (critical on Windows). Runs any configured `preRemove` hooks first (in the worktree directory, before any files are deleted).
+Safely remove a worktree. It **refuses** (exit code 1, nothing deleted) when:
+
+- the worktree has uncommitted changes, including untracked files (shared symlinked/junctioned directories do not count), or
+- the branch has commits that are not merged into its base branch.
+
+The base is the `--from` ref recorded at create time (`git config branch.<name>.gitwt-base`). For worktrees created before that existed it falls back to the stored metadata, then the config `baseBranch`, then `origin/HEAD`, then `main`/`master`. A branch with no new commits counts as merged. `--force` bypasses both checks.
+
+Removal order: every `node_modules` (root and nested) is deleted directly, remaining junctions/symlinks are unlinked (never followed; a link target is never deleted or emptied), then the directory and the git worktree registration are removed. Runs any configured `preRemove` hooks first.
 
 ```bash
-# Interactive confirmation
+# Interactive confirmation (only when stdin is a TTY)
 git-wt remove my-feature
 
-# Skip confirmation
+# Skip the confirmation prompt only; safety checks still apply
+git-wt remove my-feature --yes
+
+# Discard uncommitted / unmerged work and skip everything
 git-wt remove my-feature --force
 
 # Also delete the branch ref after removing the worktree
 git-wt remove my-feature --delete-branch
 ```
 
-`git-wt merge --remove` automatically passes `--delete-branch` since the branch was just merged.
+If stdin is not a TTY (CI, scripts, Claude Code sessions) the prompt is skipped automatically, as with `--yes`. Running `remove` from inside the worktree being removed is refused with an error (the directory is in use, notably on Windows); run it from the main checkout or any other directory.
+
+`git-wt merge --remove` removes the worktree (and branch) after a successful merge; the clean/merged checks still apply. `merge` itself never prompts.
+
+All commands work from the main checkout, from a linked worktree, or from any subdirectory of either. Config, file-rule sources and `worktreeDir` are always resolved relative to the main checkout.
 
 ### `git-wt install-hooks`
 
@@ -126,7 +142,13 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
   // Where to place worktrees (relative to repo root)
   "worktreeDir": "../{repo}--{branch}",
 
-  // File handling rules
+  // File handling rules. If you set "files" it FULLY REPLACES the defaults
+  // (no merging) - the defaults also symlink CLAUDE.md and .claude.
+  // Use [] for no rules. A "symlink" rule on a directory (e.g. "data" or the
+  // nested ".suite/verified") creates a junction (Windows) / symlink to the
+  // main checkout's directory, creating parent dirs as needed. If git would
+  // show the link as untracked, it is added to the repo's shared
+  // info/exclude (common dir, so it applies to all worktrees).
   "files": [
     { "pattern": ".env", "strategy": "copy" },
     { "pattern": ".env.*", "strategy": "copy" },
@@ -134,7 +156,10 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
     { "pattern": ".vscode", "strategy": "symlink" }
   ],
 
-  // Port auto-assignment
+  // Fallback base branch for `remove`'s merged check (worktrees without a recorded base)
+  "baseBranch": "main",
+
+  // Port auto-assignment. Use "ports": false (or { "enabled": false }) to disable entirely.
   "ports": {
     "enabled": true,
     "basePort": 3000,
@@ -170,6 +195,7 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
 | `.env.*` (root) | **copy** | Catches `.env.local`, `.env.docker`, etc. |
 | `apps/*/.env*` | **copy** | Per-app env files in monorepo apps |
 | `.vscode/` | **symlink** | IDE settings stay consistent across worktrees |
+| `CLAUDE.md`, `.claude/` | **symlink** | Claude Code settings shared (replace via your own `files` list) |
 | `node_modules/` | **reinstall** | Lockfile makes it deterministic; symlinks would break hoisting |
 | `.turbo/`, `.next/` | **ignore** | Auto-regenerated on first run |
 
