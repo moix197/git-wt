@@ -147,7 +147,7 @@ describe("core/files", () => {
   });
 });
 
-import { ensureLinkIgnored, escapeIgnorePattern, trackedInHistory } from "../../src/core/files.js";
+import { ancestorTrackedAsNonDir, ensureLinkIgnored, escapeIgnorePattern, trackedInHistory } from "../../src/core/files.js";
 
 describe("escapeIgnorePattern", () => {
   it("escapes comment/negation markers, glob characters, spaces and backslashes", () => {
@@ -234,6 +234,67 @@ describe("core/files directory symlink rules (real git)", () => {
     if (process.platform === "win32") expect(trackedInHistory(wt, "DATA")).toMatch(/^[0-9a-f]{40}$/);
     for (const rel of ["nothere", "dat", "data/sub/x", "fil"]) expect(trackedInHistory(wt, rel), rel).toBe("");
     expect(trackedInHistory(path.join(wt, ".."), "data")).toBeUndefined();
+  });
+
+  it("trackedInHistory also finds commits reachable only from reflogs: a reset-away commit, stash@{1}, another worktree's HEAD reflog", () => {
+    repo.git("commit", "--allow-empty", "-m", "base");
+    createFileStructure(repo.repoRoot, { "gone/x.txt": "x" });
+    repo.git("add", "gone");
+    repo.git("commit", "-qm", "gone");
+    repo.git("reset", "-q", "--hard", "HEAD~1");
+    createFileStructure(repo.repoRoot, { "stashed/s.txt": "s" });
+    repo.git("add", "stashed");
+    repo.git("stash", "-q");
+    repo.git("commit", "--allow-empty", "-qm", "between");
+    fs.writeFileSync(path.join(repo.repoRoot, "README.md"), "changed\n");
+    repo.git("stash", "-q");
+    repo.git("worktree", "add", wt, "-b", "feat");
+    createFileStructure(wt, { "wtonly/w.txt": "w" });
+    execFileSync("git", ["-C", wt, "add", "wtonly"]);
+    execFileSync("git", ["-C", wt, "commit", "-qm", "wtonly"]);
+    execFileSync("git", ["-C", wt, "reset", "-q", "--hard", "HEAD~1"]);
+    for (const rel of ["gone", "stashed", "wtonly"]) {
+      expect(trackedInHistory(repo.repoRoot, rel), rel).toMatch(/^[0-9a-f]{40}$/);
+      expect(trackedInHistory(wt, rel), rel).toMatch(/^[0-9a-f]{40}$/);
+    }
+  });
+
+  it("ancestorTrackedAsNonDir finds a parent tracked as a file, symlink or gitlink (any case, any ref), not one that is an ordinary directory", () => {
+    repo.git("commit", "--allow-empty", "-m", "base");
+    const base = repo.git("rev-parse", "HEAD").trim();
+    const onBranch = (name: string, mode: string, p: string, content: string) => {
+      const blob = execFileSync("git", ["-C", repo.repoRoot, "hash-object", "-w", "--stdin"], { input: content, encoding: "utf-8" }).trim();
+      const oid = mode === "160000" ? base : blob;
+      repo.git("read-tree", base);
+      repo.git("update-index", "--add", "--cacheinfo", `${mode},${oid},${p}`);
+      const tree = repo.git("write-tree").trim();
+      const c = execFileSync("git", ["-C", repo.repoRoot, "commit-tree", tree, "-p", base, "-m", name], { encoding: "utf-8" }).trim();
+      repo.git("branch", "-f", name, c);
+      repo.git("read-tree", base);
+      return c;
+    };
+    const file = onBranch("asfile", "100644", "a/b", "f");
+    const link = onBranch("aslink", "120000", "l", "target");
+    const sub = onBranch("assub", "160000", "s/t", "");
+    const upper = onBranch("asupper", "100644", "U[1]", "f");
+    onBranch("asdir", "100644", "d/x/deep.txt", "x");
+    onBranch("asdir2", "100644", "a/b/c/other.txt", "o");
+    onBranch("asdir3", "100644", "B[1]/x.txt", "x");
+    repo.git("worktree", "add", wt, "-b", "feat", base);
+
+    expect(ancestorTrackedAsNonDir(wt, "a/b/c/verified")).toEqual({ ancestor: "a/b", commit: file });
+    expect(ancestorTrackedAsNonDir(wt, "l/verified")).toEqual({ ancestor: "l", commit: link });
+    expect(ancestorTrackedAsNonDir(wt, "s/t/verified")).toEqual({ ancestor: "s/t", commit: sub });
+    expect(ancestorTrackedAsNonDir(wt, "U[1]/v")).toEqual({ ancestor: "U[1]", commit: upper });
+    if (process.platform === "win32") expect(ancestorTrackedAsNonDir(wt, "u[1]/v")).toEqual({ ancestor: "u[1]", commit: upper });
+    // glob characters are escaped in the exclude: a directory named `B[1]` (whose
+    // unescaped `B[1]/**` would match `B1/...` instead) is still a directory
+    expect(ancestorTrackedAsNonDir(wt, "B[1]/v")).toBeNull();
+    // ordinary directories with tracked files below them do not count, at any depth
+    expect(ancestorTrackedAsNonDir(wt, "d/x/verified")).toBeNull();
+    expect(ancestorTrackedAsNonDir(wt, "a/b/c/d/verified")).toEqual({ ancestor: "a/b", commit: file });
+    expect(ancestorTrackedAsNonDir(wt, "top")).toBeNull();
+    expect(ancestorTrackedAsNonDir(path.join(wt, ".."), "a/b/c")).toBeUndefined();
   });
 
   it("falls back to an escaped, idempotent, CRLF-tolerant exclude entry only when ignored in main but untracked in the worktree", () => {

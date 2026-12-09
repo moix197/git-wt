@@ -582,6 +582,78 @@ describe("symlink rules only link paths git ignores in the worktree", () => {
     git(wt, "checkout", "-q", "feat");
     mainIntact(main);
   });
+
+  it("a ref that tracks the parent '.suite' as a file blocks linking .suite/verified; checkout there and back: main intact", () => {
+    const { main, base, create, wtPath } = setup("ancfile", linkRules, { ".gitignore": ".suite/verified/\n" });
+    git(main, "checkout", "-q", "-b", "old");
+    fs.writeFileSync(path.join(main, ".suite"), "a file");
+    git(main, "add", ".suite");
+    git(main, "commit", "-qm", "old tracks .suite as a file");
+    const oldCommit = git(main, "rev-parse", "--short", "HEAD");
+    git(main, "checkout", "-q", base);
+    createFileStructure(main, mainFiles);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(fs.existsSync(path.join(wt, ".suite/verified"))).toBe(false);
+    expect(r.out).toContain(`'.suite/verified' (symlink): commit ${oldCommit} adds, changes or removes '.suite' as a file`);
+    git(wt, "checkout", "-q", "old");
+    git(wt, "checkout", "-q", "feat");
+    mainIntact(main);
+  });
+
+  it("a ref where '.suite' is an ordinary directory with other tracked files does not block linking .suite/verified", () => {
+    const { main, base, create, wtPath } = setup("ancdir", linkRules, { ".gitignore": ".suite/verified/\n" });
+    git(main, "checkout", "-q", "-b", "other");
+    createFileStructure(main, { ".suite/other.txt": "o", ".suite/deep/er/x.txt": "x" });
+    git(main, "add", ".suite");
+    git(main, "commit", "-qm", "other tracks files under .suite");
+    git(main, "checkout", "-q", base);
+    createFileStructure(main, mainFiles);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(isLink(path.join(wt, ".suite/verified"))).toBe(true);
+    git(wt, "checkout", "-q", "other");
+    git(wt, "checkout", "-q", "feat");
+    mainIntact(main);
+  });
+
+  it("a commit reachable only from the reflog that tracked data/ blocks linking it; checkout there and back: main intact", () => {
+    const { main, create, wtPath } = setup("reflog", linkRules, { ".gitignore": "data/\n" });
+    createFileStructure(main, { "data/sentinel.txt": "main sentinel" });
+    git(main, "add", "-f", "data/sentinel.txt");
+    git(main, "commit", "-qm", "tracks data/sentinel.txt");
+    const sha = git(main, "rev-parse", "HEAD");
+    git(main, "reset", "-q", "HEAD~1");
+    createFileStructure(main, mainFiles);
+    expect(git(main, "branch", "-a", "--contains", sha)).toBe("");
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(fs.existsSync(path.join(wt, "data"))).toBe(false);
+    expect(r.out).toContain(`'data' (symlink): commit ${sha.slice(0, 7)}`);
+    git(wt, "checkout", "-q", sha);
+    git(wt, "checkout", "-q", "feat");
+    expect(read(path.join(main, "data/sentinel.txt"))).toBe("main sentinel");
+    mainIntact(main);
+  });
+
+  it("an older stash entry (stash@{1}) that tracked data/ blocks linking it", () => {
+    const { main, create, wtPath } = setup("stash", linkRules, { ".gitignore": "data/\n" });
+    createFileStructure(main, { "data/stashed.txt": "s" });
+    git(main, "add", "-f", "data/stashed.txt");
+    git(main, "stash", "-q");
+    fs.writeFileSync(path.join(main, "README.md"), "changed\n");
+    git(main, "stash", "-q");
+    expect(git(main, "stash", "list").split("\n")).toHaveLength(2);
+    createFileStructure(main, mainFiles);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    expect(fs.existsSync(path.join(wtPath("feat"), "data"))).toBe(false);
+    expect(r.out).toMatch(/'data' \(symlink\): commit \w+ tracks it/);
+    mainIntact(main);
+  });
 });
 
 describe("remove refuses worktrees with initialised submodules unless --force", () => {

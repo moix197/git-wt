@@ -148,32 +148,79 @@ export function trackedInWorktree(worktreePath: string, rel: string): boolean | 
   }
 }
 
+const ICASE = process.platform === "win32" || process.platform === "darwin";
+
 /** `rel` as a pathspec matching exactly that path and everything under it (case-insensitively where the filesystem is). */
 function literalPathspec(rel: string): string {
-  const magic = process.platform === "win32" || process.platform === "darwin" ? "literal,icase" : "literal";
-  return `:(${magic})${rel}`;
+  return `:(${ICASE ? "literal,icase" : "literal"})${rel}`;
+}
+
+/** A pathspec excluding everything strictly under `rel` (any depth), but not `rel` itself, even when it is a gitlink. */
+function excludeBelowPathspec(rel: string): string {
+  // Bracket classes, not backslashes: git for Windows turns `\` in a pathspec into `/`.
+  const glob = rel.replace(/[\\*?[]/g, (c) => (c === "\\" ? "[\\\\]" : `[${c}]`));
+  return `:(${ICASE ? "exclude,glob,icase" : "exclude,glob"})${glob}/**`;
 }
 
 /**
- * The first commit reachable from any ref (branches, tags, stash, every
- * worktree's HEAD) that has anything at or under `rel` in its tree, "" if no
- * commit ever had, undefined if git cannot tell. A directory linked into the
- * worktree is written through by any checkout/reset/rebase/merge that moves
- * to such a commit, so such a path must never be linked.
- * `--full-history`: without it, a path added on a merged side branch and gone
- * again at the merge is pruned by history simplification and missed.
+ * The commits searched for anything that must never be linked: every ref
+ * (branches, tags, refs/stash), every worktree's HEAD, and every reflog entry
+ * (including every worktree's HEAD reflog and older stash entries, which only
+ * the refs/stash reflog keeps). `--full-history`: without it, a path added on
+ * a merged side branch and gone again at the merge is pruned by history
+ * simplification and missed.
+ */
+const HISTORY = ["--all", "--reflog", "--full-history"];
+
+/**
+ * The first commit in HISTORY that has anything at or under `rel` in its
+ * tree, "" if no commit ever had, undefined if git cannot tell. A directory
+ * linked into the worktree is written through by any checkout/reset/rebase/
+ * merge that moves to such a commit, so such a path must never be linked.
  */
 export function trackedInHistory(worktreePath: string, rel: string): string | undefined {
   if (!isOwnTop(worktreePath)) return undefined;
   try {
-    return exec(
-      "git",
-      ["-C", worktreePath, "rev-list", "--all", "--full-history", "-1", "--", literalPathspec(rel)],
-      { env: pathspecEnv() },
-    );
+    return exec("git", ["-C", worktreePath, "rev-list", ...HISTORY, "-1", "--", literalPathspec(rel)], {
+      env: pathspecEnv(),
+    });
   } catch {
     return undefined;
   }
+}
+
+/**
+ * For a nested `rel` (forward slashes): the first proper ancestor that some
+ * commit in HISTORY has as a non-directory (file, symlink or gitlink), with a
+ * commit whose diff adds, changes or removes it there; null if none, undefined
+ * if git cannot tell. Checking out such a commit in the worktree replaces the
+ * ancestor directory, removing it recursively through a link below it.
+ * Only changes at exactly the ancestor are considered (everything under it is
+ * excluded), and a tree-to-tree change never shows an entry at the tree's own
+ * path, so a commit is listed only if the ancestor is a non-tree on at least
+ * one side of its diff; any commit that has it so is, or descends from, one
+ * whose diff introduces it, which the walk reaches.
+ */
+export function ancestorTrackedAsNonDir(
+  worktreePath: string,
+  rel: string,
+): { ancestor: string; commit: string } | null | undefined {
+  if (!isOwnTop(worktreePath)) return undefined;
+  const parts = rel.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const ancestor = parts.slice(0, i).join("/");
+    try {
+      const commit = exec(
+        "git",
+        ["-C", worktreePath, "rev-list", ...HISTORY, "-1", "--", literalPathspec(ancestor), excludeBelowPathspec(ancestor)],
+        { env: pathspecEnv() },
+      );
+      if (commit) return { ancestor, commit };
+    } catch {
+      return undefined;
+    }
+  }
+  return null;
 }
 
 /** `git check-ignore` for `rel` in `dir`: true/false, undefined if git cannot tell. */
@@ -191,7 +238,8 @@ function checkIgnored(dir: string, rel: string): boolean | undefined {
  * Why a `symlink` rule must not link `rel` (forward slashes) into the
  * worktree, or null if it may. A link is only safe while git in the worktree
  * never writes or deletes through it: the path must not be tracked by any
- * commit (checkout/reset/rebase would write into the main checkout's copy)
+ * commit, nor a parent directory of it tracked as a file by one
+ * (checkout/reset/rebase would write into or delete the main checkout's copy)
  * and must be ignored (else `add -A` stages main's files and `reset --hard` or
  * `stash` deletes them through the link).
  * The ignore test here is a pre-check, made before anything is created:
@@ -216,6 +264,20 @@ function linkRefusal(repoRoot: string, worktreePath: string, rel: string, isDir:
     return (
       `commit ${short} tracks it (or something under it), so it was not linked: ` +
       `checking out or resetting to such a commit in the worktree would write into the main checkout's copy.`
+    );
+  }
+  const parent = ancestorTrackedAsNonDir(worktreePath, rel);
+  if (parent === undefined) return "could not check with git whether any commit tracks a parent directory of it as a file, so it was not linked.";
+  if (parent) {
+    let short = parent.commit;
+    try {
+      short = exec("git", ["-C", worktreePath, "rev-parse", "--short", parent.commit]);
+    } catch {
+      // keep the full id
+    }
+    return (
+      `commit ${short} adds, changes or removes '${parent.ancestor}' as a file (not a directory), so it was not linked: ` +
+      `checking out a commit that has it as a file would delete the main checkout's copy through the link.`
     );
   }
   return null;
