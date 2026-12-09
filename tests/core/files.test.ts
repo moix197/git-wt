@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createTempDir, createFileStructure, type TempDirContext } from "../helpers/mock-fs.js";
@@ -78,10 +79,27 @@ describe("core/files", () => {
   });
 
   describe("applyFileRules", () => {
-    it("copies files with copy strategy", () => {
-      createFileStructure(ctx.root, { ".env": "PORT=3000\nDB=postgres" });
+    /** A fresh repository: file rules only act in a directory git confirms nothing is tracked in. */
+    const gitDir = (dir: string) => {
+      fs.mkdirSync(dir);
+      execFileSync("git", ["init", "-q", dir]);
+      return dir;
+    };
+
+    it("skips every rule when git cannot check the destination (not a repository of its own)", () => {
+      createFileStructure(ctx.root, { ".env": "PORT=3000" });
       const dest = path.join(ctx.root, "worktree");
       fs.mkdirSync(dest);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      applyFileRules([{ pattern: ".env", strategy: "copy" }], ctx.root, dest);
+      expect(fs.existsSync(path.join(dest, ".env"))).toBe(false);
+      expect(warn.mock.calls.join("\n")).toMatch(/could not check with git/);
+      warn.mockRestore();
+    });
+
+    it("copies files with copy strategy", () => {
+      createFileStructure(ctx.root, { ".env": "PORT=3000\nDB=postgres" });
+      const dest = gitDir(path.join(ctx.root, "worktree"));
 
       applyFileRules(
         [{ pattern: ".env", strategy: "copy" }],
@@ -99,8 +117,7 @@ describe("core/files", () => {
       fs.mkdirSync(vscodeDir);
       fs.writeFileSync(path.join(vscodeDir, "settings.json"), "{}");
 
-      const dest = path.join(ctx.root, "worktree");
-      fs.mkdirSync(dest);
+      const dest = gitDir(path.join(ctx.root, "worktree"));
 
       applyFileRules(
         [{ pattern: ".vscode", strategy: "symlink" }],
@@ -116,8 +133,7 @@ describe("core/files", () => {
       createFileStructure(ctx.root, {
         "apps/web/.env": "PORT=3000",
       });
-      const dest = path.join(ctx.root, "worktree");
-      fs.mkdirSync(dest);
+      const dest = gitDir(path.join(ctx.root, "worktree"));
 
       applyFileRules(
         [{ pattern: "apps/web/.env", strategy: "copy" }],
@@ -130,7 +146,6 @@ describe("core/files", () => {
   });
 });
 
-import { execFileSync } from "node:child_process";
 import { ensureLinkIgnored, escapeIgnorePattern } from "../../src/core/files.js";
 
 describe("escapeIgnorePattern", () => {

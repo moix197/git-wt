@@ -382,14 +382,14 @@ describe("git-wt CLI data-loss regressions (real fs/git)", () => {
     expect(fs.readFileSync(path.join(main, "shared/s.txt"), "utf-8")).toBe("main-untracked");
   });
 
-  it("a junctioned tracked .claude does not surface main's working-copy changes as dirty", () => {
+  it("a junctioned untracked .claude does not surface main's working-copy changes as dirty", () => {
     const root = tmp("claude");
     const main = path.join(root, "repo");
     fs.mkdirSync(main);
     const base = initRepo(main, {
-      ".claude/settings.json": "{}\n",
       ".git-wt.json": cfg({ worktreeDir: "../{repo}--{branch}", files: [{ pattern: ".claude", strategy: "symlink" }] }),
     });
+    createFileStructure(main, { ".claude/settings.json": "{}\n" }); // untracked, not ignored
     expect(run(main, "create", "feat", "--from", base, "--local").code).toBe(0);
     const feat = path.join(root, "repo--feat");
     expect(fs.lstatSync(path.join(feat, ".claude")).isSymbolicLink()).toBe(true);

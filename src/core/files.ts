@@ -113,7 +113,47 @@ function containsLink(dir: string): boolean {
 }
 
 /**
+ * `git -C <dir>` walks up to a parent repository when <dir> has no usable
+ * .git: only ask git about directories it resolves to themselves.
+ */
+function isOwnTop(dir: string): boolean {
+  try {
+    return samePath(exec("git", ["-C", dir, "rev-parse", "--show-toplevel"]), dir);
+  } catch {
+    return false;
+  }
+}
+
+/** process.env without the variables that would turn `:(literal)` pathspec magic off or into globs. */
+function pathspecEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const k of ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]) delete env[k];
+  return env;
+}
+
+/**
+ * True if the worktree's index has anything at or under `rel` (forward
+ * slashes), false if nothing, undefined if git cannot tell (then the caller
+ * must not touch the path). Matched literally, and case-insensitively where
+ * the filesystem is (a rule's `.claude` finds a tracked `.Claude` there).
+ */
+export function trackedInWorktree(worktreePath: string, rel: string): boolean | undefined {
+  if (!isOwnTop(worktreePath)) return undefined;
+  const magic = process.platform === "win32" || process.platform === "darwin" ? "literal,icase" : "literal";
+  try {
+    const out = exec("git", ["-C", worktreePath, "ls-files", "-z", "--", `:(${magic})${rel}`], { env: pathspecEnv() });
+    return out.length > 0;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Apply file rules: copy or symlink files from main worktree to new worktree.
+ *
+ * Only paths that are NOT tracked in the worktree are ever copied or linked
+ * (checked per match with `git ls-files`): a tracked path keeps the copy that
+ * `git worktree add` checked out, and the rule is skipped with a warning.
  *
  * Nothing is ever written, deleted, copied or linked at a destination that is
  * reached through a link: once an earlier rule linked `apps`, `apps/web/data`
@@ -153,6 +193,19 @@ export function applyFileRules(
       if (parentLink) {
         const via = path.relative(worktreePath, parentLink).split(path.sep).join("/");
         console.warn(`Skipping '${shown}' (${rule.strategy}): '${via}' is already a link, so its content is shared.`);
+        continue;
+      }
+
+      // Tracked content belongs to the worktree's own checkout. Linking it would
+      // let git in the worktree (checkout, stash, clean, commit -a) act on the
+      // main checkout's files; copying it would make the fresh worktree dirty.
+      const tracked = trackedInWorktree(worktreePath, shown);
+      if (tracked !== false) {
+        console.warn(
+          tracked
+            ? `Skipping '${shown}' (${rule.strategy}): it is tracked, so the worktree keeps its own checked-out copy.`
+            : `Skipping '${shown}' (${rule.strategy}): could not check with git whether it is tracked in the worktree.`,
+        );
         continue;
       }
 
@@ -221,15 +274,6 @@ export function ensureLinkIgnored(mainRoot: string, worktreePath: string, relPat
   const rel = relPath.split(path.sep).join("/");
   const git = (cwd: string, args: string[]) => exec("git", ["-C", cwd, ...args]);
 
-  // `git -C <dir>` walks up to a parent repository when <dir> has no usable
-  // .git: only ask git about directories it resolves to themselves.
-  const isOwnTop = (dir: string) => {
-    try {
-      return samePath(git(dir, ["rev-parse", "--show-toplevel"]), dir);
-    } catch {
-      return false;
-    }
-  };
   if (!isOwnTop(mainRoot) || !isOwnTop(worktreePath)) return false;
 
   // 1. Must be ignored in the main checkout (exit 0 = ignored; tracked paths are never reported).

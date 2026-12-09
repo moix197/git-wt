@@ -272,8 +272,8 @@ export function safeSymlink(target: string, link: string, root: string): void {
   }
   assertWritableInWorktree(root, link, true);
 
-  // Remove existing entry at link path — may be tracked in git and materialized
-  // by `git worktree add`, or a stale symlink from a prior run.
+  // Remove an existing entry at the link path (a stale link from a prior run,
+  // or an untracked leftover: applyFileRules never links over a tracked path).
   try {
     const existing = fs.lstatSync(link);
     if (existing.isSymbolicLink() || existing.isFile()) {

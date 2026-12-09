@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { createTempDir, createFileStructure, type TempDirContext } from "../helpers/mock-fs.js";
 import { linkAtOrAbove, safeSymlink, UnsafeWriteError } from "../../src/platform/fs.js";
 import { applyFileRules, isPatternSafe } from "../../src/core/files.js";
@@ -79,6 +80,8 @@ describe("create-time writes stay inside the worktree", () => {
     main = path.join(ctx.root, "main");
     wt = path.join(ctx.root, "wt");
     fs.mkdirSync(wt);
+    // a repository of its own: file rules only act where git confirms nothing is tracked
+    execFileSync("git", ["init", "-q", wt]);
   });
   afterEach(() => {
     vi.restoreAllMocks();

@@ -4,6 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createFileStructure } from "../helpers/mock-fs.js";
+import { DEFAULT_CONFIG } from "../../src/constants.js";
 
 /**
  * Regressions for ways git-wt wrote to or deleted files OUTSIDE the worktree it
@@ -418,6 +419,64 @@ describe("remove never deletes another worktree's directory through a link", () 
     expect(r.code, r.out).toBe(0);
     expect(fs.existsSync(path.join(root, "repo--s"))).toBe(false);
     expect(registered()).not.toContain("repo--s");
+  });
+});
+
+describe("file rules never replace a path that is tracked in the worktree", () => {
+  it("default rules over tracked .claude/.vscode/CLAUDE.md: real copies; git commands in the worktree leave main alone", () => {
+    const { main, create, wtPath } = setup(
+      "tracked",
+      { files: [...DEFAULT_CONFIG.files, { pattern: "data", strategy: "symlink" }] },
+      { ".claude/a.md": "committed", ".vscode/settings.json": "{}", "CLAUDE.md": "committed claude", ".gitignore": "data/\n" },
+    );
+    createFileStructure(main, { "data/d.txt": "d" });
+    fs.writeFileSync(path.join(main, ".claude/a.md"), "main edit");
+    fs.writeFileSync(path.join(main, ".claude/settings.local.json"), "local");
+    fs.writeFileSync(path.join(main, "CLAUDE.md"), "main claude edit");
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toMatch(/'\.claude' \(symlink\): it is tracked/);
+    const wt = wtPath("feat");
+    for (const p of [".claude", ".vscode", "CLAUDE.md"]) expect(isLink(path.join(wt, p)), p).toBe(false);
+    expect(fs.lstatSync(path.join(wt, ".claude")).isDirectory()).toBe(true);
+    expect(read(path.join(wt, ".claude/a.md"))).toBe("committed");
+    expect(read(path.join(wt, "CLAUDE.md"))).toBe("committed claude");
+    expect(isLink(path.join(wt, "data"))).toBe(true); // ignored: still linked
+    expect(git(wt, "status", "--porcelain")).toBe("");
+
+    const mainIntact = () => {
+      expect(read(path.join(main, ".claude/a.md"))).toBe("main edit");
+      expect(read(path.join(main, ".claude/settings.local.json"))).toBe("local");
+      expect(read(path.join(main, "CLAUDE.md"))).toBe("main claude edit");
+      expect(read(path.join(main, "data/d.txt"))).toBe("d");
+    };
+    git(wt, "stash");
+    mainIntact();
+    git(wt, "checkout", "--", ".");
+    mainIntact();
+    git(wt, "clean", "-fd");
+    mainIntact();
+    fs.writeFileSync(path.join(wt, ".claude/a.md"), "wt edit");
+    git(wt, "commit", "-qam", "wt");
+    mainIntact();
+    expect(git(wt, "show", "HEAD:.claude/a.md")).toBe("wt edit");
+  });
+
+  it("a copy rule over a tracked file is skipped too: the fresh worktree stays clean", () => {
+    const { main, create, wtPath } = setup(
+      "trackedcopy",
+      { files: [{ pattern: "cfg.json", strategy: "copy" }, { pattern: ".env", strategy: "copy" }] },
+      { "cfg.json": "committed", ".gitignore": ".env\n" },
+    );
+    fs.writeFileSync(path.join(main, "cfg.json"), "main edit");
+    fs.writeFileSync(path.join(main, ".env"), "SECRET=1");
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toMatch(/'cfg\.json' \(copy\): it is tracked/);
+    const wt = wtPath("feat");
+    expect(read(path.join(wt, "cfg.json"))).toBe("committed");
+    expect(read(path.join(wt, ".env"))).toBe("SECRET=1");
+    expect(git(wt, "status", "--porcelain")).toBe("");
   });
 });
 
