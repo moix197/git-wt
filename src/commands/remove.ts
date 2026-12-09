@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { Command } from "commander";
 import {
@@ -8,9 +9,10 @@ import {
   resolveBase,
   isMerged,
   getDirtyEntries,
+  verifyWorktreeRoot,
 } from "../core/worktree.js";
 import { deallocatePort } from "../core/ports.js";
-import { loadConfig, getRepoRoot } from "../core/config.js";
+import { loadConfig, getRepoRoot, getCommonDir, isPathInside, samePath } from "../core/config.js";
 import { detectEnvironment } from "../core/detect.js";
 import { runHooks } from "../core/hooks.js";
 import { safeRemoveDir } from "../platform/fs.js";
@@ -27,61 +29,89 @@ export interface RemoveOptions {
   base?: string;
 }
 
-function normalize(p: string): string {
-  const r = path.resolve(p);
-  return process.platform === "win32" ? r.toLowerCase() : r;
+/** True if `dir` is `root` or inside it (real paths, so 8.3 short names and links cannot slip past). */
+export function isInside(dir: string, root: string): boolean {
+  return isPathInside(dir, root);
 }
 
-/** True if `dir` is `root` or inside it. */
-export function isInside(dir: string, root: string): boolean {
-  const d = normalize(dir);
-  const r = normalize(root);
-  return d === r || d.startsWith(r + path.sep);
+/**
+ * Why a worktree must never be removed, even with --force (null if it may be).
+ * `index` is its position in `git worktree list` (0 = the main worktree, whose
+ * listed path may even be the git dir itself for submodules and separate git
+ * dirs). Removing a directory that contains the common git dir would destroy
+ * the repository.
+ */
+export function protectedTargetReason(index: number, wtPath: string, commonDir: string): string | null {
+  if (index === 0) {
+    return "it is the main worktree (the repository's own checkout)";
+  }
+  if (isPathInside(commonDir, wtPath)) {
+    return `it contains the repository's git directory (${commonDir})`;
+  }
+  return null;
+}
+
+function fail(lines: string[]): never {
+  for (const l of lines) console.error(l);
+  process.exit(1);
 }
 
 export async function performRemove(branch: string, opts: RemoveOptions): Promise<void> {
   const worktrees = listWorktrees();
-  const wt = worktrees.find((w) => w.branch === branch);
+  const index = worktrees.findIndex((w) => w.branch === branch);
+  const wt = worktrees[index];
 
   if (!wt) {
-    console.error(`Error: No worktree found for branch '${branch}'.`);
-    process.exit(1);
+    fail([`Error: No worktree found for branch '${branch}'.`]);
   }
 
-  const repoRoot = getRepoRoot();
-  if (normalize(wt.path) === normalize(repoRoot)) {
-    console.error(`Error: '${branch}' is the main checkout; it cannot be removed.`);
-    process.exit(1);
+  // Never overridable: the main worktree, or anything holding the git dir.
+  const protectedReason = protectedTargetReason(index, wt.path, getCommonDir());
+  if (protectedReason) {
+    fail([`Error: refusing to remove '${branch}' at ${wt.path}: ${protectedReason}. --force does not override this.`]);
   }
 
   // The directory is in use (and on Windows cannot be deleted) when we run
   // from inside it. Refuse up front, before touching anything.
   if (isInside(process.cwd(), wt.path)) {
-    console.error(
+    fail([
       `Error: current directory is inside the worktree being removed:\n  ${wt.path}\n` +
-        `Run 'git-wt remove ${branch}' from the main checkout (${repoRoot}) or another directory.`,
-    );
-    process.exit(1);
+        `Run 'git-wt remove ${branch}' from the main checkout or another directory.`,
+    ]);
   }
 
+  const repoRoot = getRepoRoot();
   const config = loadConfig(repoRoot);
+  const exists = fs.existsSync(wt.path);
 
   // Safety checks (bypassed only by --force)
   if (!opts.force) {
     const problems: string[] = [];
 
-    let dirty: string[] = [];
-    try {
-      dirty = getDirtyEntries(wt.path);
-    } catch {
-      problems.push("could not verify whether the worktree has uncommitted changes");
+    if (wt.locked !== undefined) {
+      problems.push(`worktree is locked${wt.locked ? ` (${wt.locked})` : ""}; unlock it with 'git worktree unlock'`);
     }
-    if (dirty.length > 0) {
-      const shown = dirty.slice(0, 10).join("\n    ");
-      const more = dirty.length > 10 ? `\n    ... and ${dirty.length - 10} more` : "";
-      problems.push(
-        `worktree has uncommitted changes (${dirty.length} entr${dirty.length === 1 ? "y" : "ies"}, incl. untracked):\n    ${shown}${more}`,
-      );
+
+    if (exists) {
+      // Only trust git's view of the worktree if git resolves it to itself.
+      const unverifiable = verifyWorktreeRoot(wt.path);
+      if (unverifiable) {
+        problems.push(unverifiable);
+      } else {
+        let dirty: string[] = [];
+        try {
+          dirty = getDirtyEntries(wt.path);
+        } catch {
+          problems.push("could not verify whether the worktree has uncommitted changes");
+        }
+        if (dirty.length > 0) {
+          const shown = dirty.slice(0, 10).join("\n    ");
+          const more = dirty.length > 10 ? `\n    ... and ${dirty.length - 10} more` : "";
+          problems.push(
+            `worktree has uncommitted changes (${dirty.length} entr${dirty.length === 1 ? "y" : "ies"}, incl. untracked):\n    ${shown}${more}`,
+          );
+        }
+      }
     }
 
     const base = opts.base ?? resolveBase(branch, config.baseBranch);
@@ -92,10 +122,11 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
     }
 
     if (problems.length > 0) {
-      console.error(`Refusing to remove worktree '${branch}' at ${wt.path}:`);
-      for (const p of problems) console.error(`  - ${p}`);
-      console.error(`\nNothing was removed. Use '--force' to remove it anyway (this discards that work).`);
-      process.exit(1);
+      fail([
+        `Refusing to remove worktree '${branch}' at ${wt.path}:`,
+        ...problems.map((p) => `  - ${p}`),
+        `\nNothing was removed. Use '--force' to remove it anyway (this discards that work).`,
+      ]);
     }
   }
 
@@ -110,7 +141,7 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
 
   // Run preRemove hooks BEFORE any destructive action.
   // The worktree still exists at this point so hooks can reach files in it.
-  if (config.preRemove.length > 0) {
+  if (config.preRemove.length > 0 && exists) {
     const env = detectEnvironment(repoRoot);
     const hookContext = {
       packageManager: env.packageManager,
@@ -121,26 +152,63 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
     try {
       runHooks(config.preRemove, wt.path, hookContext);
     } catch {
-      console.error(
+      fail([
         `Pre-remove hooks failed. Worktree was NOT removed.\n` +
           `Fix the hook or run 'git-wt remove ${branch} --force' after manual cleanup.`,
-      );
-      process.exit(1);
+      ]);
+    }
+  }
+
+  // Only reached with --force for a locked worktree; git will not drop a locked registration.
+  if (wt.locked !== undefined) {
+    try {
+      exec("git", ["worktree", "unlock", wt.path]);
+    } catch {
+      // verified below
     }
   }
 
   console.log("Removing node_modules, then unlinking symlinks/junctions...");
-  safeRemoveDir(wt.path);
+  try {
+    safeRemoveDir(wt.path);
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    fail([
+      `Error: could not finish deleting ${wt.path}`,
+      `  ${e.code ? `${e.code}: ` : ""}${e.message}`,
+      `Part of the worktree may already be deleted. Linked directories (junctions/symlinks) are only`,
+      `ever unlinked, never followed, so their targets are untouched.`,
+      `Close whatever is using the directory (editor, terminal, dev server) and re-run:`,
+      `  git-wt remove ${branch} --force`,
+      `Re-running is safe: the safety checks already passed before anything was deleted.`,
+    ]);
+  }
 
   console.log("Cleaning up git worktree...");
   try {
     removeWorktree(wt.path);
   } catch {
     // Directory already gone: just drop the registration
-    exec("git", ["worktree", "prune"]);
+    try {
+      exec("git", ["worktree", "prune"]);
+    } catch {
+      // verified below
+    }
   }
 
-  deallocatePort(branch);
+  // Report success only if both the directory and the registration are gone.
+  const dirLeft = fs.existsSync(wt.path);
+  const regLeft = listWorktrees().some((w) => samePath(w.path, wt.path));
+  if (dirLeft || regLeft) {
+    fail([
+      `Error: worktree '${branch}' was not fully removed:` +
+        (dirLeft ? `\n  - directory still exists: ${wt.path}` : "") +
+        (regLeft ? `\n  - git still lists it (see 'git worktree list'; is it locked?)` : ""),
+      `Re-running 'git-wt remove ${branch} --force' is safe.`,
+    ]);
+  }
+
+  if (config.ports.enabled) deallocatePort(branch);
   removeWorktreeMeta(branch);
 
   if (opts.deleteBranch) {

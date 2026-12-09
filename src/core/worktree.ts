@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { exec } from "../platform/shell.js";
-import { getCommonDir } from "./config.js";
+import { getCommonDir, samePath } from "./config.js";
 import { META_FILENAME } from "../constants.js";
 import type { WorktreeInfo, WorktreeMeta, WorktreeMetaStore } from "../types.js";
 
@@ -25,7 +25,7 @@ export function listWorktrees(): WorktreeInfo[] {
   const worktrees: WorktreeInfo[] = [];
   let current: Partial<WorktreeInfo> = {};
 
-  for (const line of output.split("\n")) {
+  for (const line of output.split(/\r?\n/)) {
     if (line.startsWith("worktree ")) {
       if (current.path) worktrees.push(current as WorktreeInfo);
       current = { path: line.slice("worktree ".length), bare: false };
@@ -35,6 +35,8 @@ export function listWorktrees(): WorktreeInfo[] {
       current.branch = line.slice("branch ".length).replace("refs/heads/", "");
     } else if (line === "bare") {
       current.bare = true;
+    } else if (line === "locked" || line.startsWith("locked ")) {
+      current.locked = line.length > "locked ".length ? line.slice("locked ".length) : "";
     }
   }
   if (current.path) worktrees.push(current as WorktreeInfo);
@@ -96,23 +98,66 @@ export function isMerged(branch: string, base: string): boolean {
 }
 
 /**
- * Uncommitted changes in a worktree, including untracked files. Entries that
- * are symlinks/junctions (shared dirs) are ignored: they are links, not work.
+ * Confirm git sees `worktreePath` itself as a work tree root. `git -C <dir>`
+ * walks up to parent directories, so with a missing/broken `.git` file every
+ * git answer would describe some OTHER repository. Returns null when OK,
+ * otherwise a message explaining why git's answers cannot be trusted.
+ */
+export function verifyWorktreeRoot(worktreePath: string): string | null {
+  let top: string;
+  try {
+    top = exec("git", ["-C", worktreePath, "rev-parse", "--show-toplevel"]);
+  } catch {
+    top = "";
+  }
+  if (top && samePath(top, worktreePath)) return null;
+  return (
+    `git does not recognize ${worktreePath} as a worktree root ` +
+    (top ? `(it resolves to ${top}) ` : "") +
+    `- its .git file is missing or broken, so its changes cannot be checked`
+  );
+}
+
+/** True if `rel` (relative to root) is a link or lies under a link inside root. */
+function isUnderLink(root: string, rel: string): boolean {
+  let cur = root;
+  for (const part of rel.split("/").filter(Boolean)) {
+    cur = path.join(cur, part);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      return false; // does not exist (deleted): deeper components cannot exist either
+    }
+    if (st.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+/**
+ * Uncommitted changes in a worktree, including untracked files, as
+ * `XY path` (`XY orig -> path` for renames). Content that lies under a
+ * symlink/junction at any depth (shared dirs) is skipped: it belongs to the
+ * link target, which removal never touches. Callers must have checked
+ * verifyWorktreeRoot() first.
  */
 export function getDirtyEntries(worktreePath: string): string[] {
-  const out = execRaw(["-C", worktreePath, "status", "--porcelain", "--untracked-files=all"]);
-  return out
-    .split("\n")
-    .map((l) => l.replace(/\r$/, ""))
-    .filter((l) => l.length > 3)
-    .filter((l) => {
-      const file = l.slice(3).replace(/^"|"$/g, "").replace(/\/$/, "");
-      try {
-        return !fs.lstatSync(path.join(worktreePath, file)).isSymbolicLink();
-      } catch {
-        return true; // deleted/renamed paths are real changes
-      }
-    });
+  // -z: no quoting/escaping of paths; renames come as "XY new\0orig\0".
+  const out = execRaw(["-C", worktreePath, "status", "--porcelain", "-z", "--untracked-files=all"]);
+  const tokens = out.split("\0");
+  const entries: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.length < 4) continue;
+    const xy = t.slice(0, 2);
+    const file = t.slice(3);
+    let orig: string | undefined;
+    if (/[RC]/.test(xy)) orig = tokens[++i];
+    const owned = isUnderLink(worktreePath, file) && (orig === undefined || isUnderLink(worktreePath, orig));
+    if (owned) continue;
+    entries.push(orig !== undefined ? `${xy} ${orig} -> ${file}` : `${xy} ${file}`);
+  }
+  return entries;
 }
 
 function execRaw(args: string[]): string {

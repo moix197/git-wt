@@ -54,6 +54,8 @@ export interface WorktreeInfo {
   branch: string;
   head: string;
   bare: boolean;
+  /** Set when `git worktree lock` was used; the value is the reason ("" if none). */
+  locked?: string;
 }
 
 export interface WorktreeMeta {
