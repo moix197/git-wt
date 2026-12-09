@@ -214,7 +214,7 @@ describe("core/files directory symlink rules (real git)", () => {
     // a link, so none is created; and no exclude line is written for it, so
     // `shared/` work in main and other worktrees stays visible.
     expect(fs.existsSync(path.join(wt, "shared"))).toBe(false);
-    expect(ensureLinkIgnored(repo.repoRoot, wt, "shared")).toBe(false);
+    expect(() => ensureLinkIgnored(repo.repoRoot, wt, "shared")).toThrow(/does not|did not confirm/);
     expect(readExclude()).toBe(after);
     expect(repo.git("status", "--porcelain", "-uall")).toContain("shared/s.txt");
     // ignored dirs never show up, linked or not

@@ -575,7 +575,9 @@ export function applyFileRules(
           // commit in history has such a version), then `check-ignore` on
           // the entry itself. Anything else, a failure included, takes it away
           // again; only the entry we just created is unlinked, never anything
-          // through it.
+          // through it. ensureLinkIgnored returns only once the line is in
+          // info/exclude (written now or already there) and throws otherwise,
+          // so the current branch's .gitignore alone never keeps a link.
           let verified = false;
           let failure: unknown;
           try {
@@ -660,17 +662,26 @@ export function escapeIgnorePattern(rel: string): string {
  * written only when the path is already ignored in the MAIN checkout (so it
  * can hide nothing of main's that is not hidden already); a path that is not
  * ignored there is never excluded. Idempotent and CRLF-tolerant; the shared
- * file is updated under its lock and replaced atomically. Returns true if the
- * exclude file was modified. Throws if the file cannot be updated.
+ * file is updated under its lock and replaced atomically.
+ *
+ * Contract (fail closed): returning at all means the exact line is in
+ * `info/exclude` now: true if this call wrote it, false if it was already
+ * there. Anything that prevents confirming that (git cannot resolve either
+ * checkout or the exclude file, the path is not ignored in main, the file
+ * cannot be read or updated) throws, and the caller must remove the link.
  */
 export function ensureLinkIgnored(mainRoot: string, worktreePath: string, relPath: string): boolean {
   const rel = relPath.split(path.sep).join("/");
   const git = (cwd: string, args: string[]) => exec("git", ["-C", cwd, ...args]);
 
-  if (!isOwnTop(mainRoot) || !isOwnTop(worktreePath)) return false;
+  if (!isOwnTop(mainRoot) || !isOwnTop(worktreePath)) {
+    throw new Error("git could not resolve the main checkout or the worktree");
+  }
 
   // Must be ignored in the main checkout (exit 0 = ignored; tracked paths are never reported).
-  if (!ignoredInMain(mainRoot, rel)) return false;
+  if (!ignoredInMain(mainRoot, rel)) {
+    throw new Error("git did not confirm that the main checkout ignores it, so no exclude line was written");
+  }
 
   let excludeFile: string;
   try {
@@ -678,8 +689,9 @@ export function ensureLinkIgnored(mainRoot: string, worktreePath: string, relPat
       worktreePath,
       git(worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]),
     );
-  } catch {
-    return false;
+  } catch (err) {
+    const why = err instanceof Error ? err.message.split(/\r?\n/)[0] : String(err);
+    throw new Error(`git could not locate info/exclude: ${why}`);
   }
 
   const line = `/${escapeIgnorePattern(rel)}`;
