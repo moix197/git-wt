@@ -59,3 +59,49 @@ describe("core/config", () => {
     expect(() => loadConfig(ctx.root)).toThrow();
   });
 });
+
+describe("core/config ports and files options", () => {
+  let ctx: TempDirContext;
+  beforeEach(() => {
+    ctx = createTempDir("config-test2-");
+  });
+  afterEach(() => ctx.cleanup());
+  const write = (c: unknown) =>
+    fs.writeFileSync(path.join(ctx.root, CONFIG_FILENAME), JSON.stringify(c));
+
+  it("ports: false disables port rewriting", () => {
+    write({ ports: false });
+    const config = loadConfig(ctx.root);
+    expect(config.ports.enabled).toBe(false);
+    expect(config.ports.basePort).toBe(DEFAULT_CONFIG.ports.basePort);
+  });
+
+  it("ports: { enabled: false } disables port rewriting", () => {
+    write({ ports: { enabled: false } });
+    expect(loadConfig(ctx.root).ports.enabled).toBe(false);
+  });
+
+  it("ports omitted or true keeps defaults enabled", () => {
+    write({});
+    expect(loadConfig(ctx.root).ports.enabled).toBe(true);
+    write({ ports: true });
+    expect(loadConfig(ctx.root).ports.enabled).toBe(true);
+  });
+
+  it("user files list FULLY replaces defaults (no CLAUDE.md/.claude merge)", () => {
+    write({ files: [{ pattern: ".env", strategy: "copy" }] });
+    const config = loadConfig(ctx.root);
+    expect(config.files).toEqual([{ pattern: ".env", strategy: "copy" }]);
+    expect(config.files.some((f) => f.pattern === "CLAUDE.md" || f.pattern === ".claude")).toBe(false);
+  });
+
+  it("empty files list means no file rules", () => {
+    write({ files: [] });
+    expect(loadConfig(ctx.root).files).toEqual([]);
+  });
+
+  it("baseBranch is read from config", () => {
+    write({ baseBranch: "develop" });
+    expect(loadConfig(ctx.root).baseBranch).toBe("develop");
+  });
+});

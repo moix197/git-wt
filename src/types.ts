@@ -31,6 +31,8 @@ export interface HookContext {
 
 export interface GitWtConfig {
   worktreeDir: string;
+  /** Fallback base branch for `remove` safety checks when none was recorded at create time. */
+  baseBranch?: string;
   files: FileRule[];
   ports: PortsConfig;
   env: EnvConfig;

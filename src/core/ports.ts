@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { exec } from "../platform/shell.js";
+import { getCommonDir } from "./config.js";
 import { PORTS_FILENAME } from "../constants.js";
 import type { PortStore, PortsConfig } from "../types.js";
 
 function getPortsPath(): string {
-  const gitDir = exec("git", ["rev-parse", "--git-common-dir"]);
+  const gitDir = getCommonDir();
   return path.join(gitDir, PORTS_FILENAME);
 }
 

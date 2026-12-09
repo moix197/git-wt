@@ -6,6 +6,7 @@ import {
   createWorktree,
   addExistingBranch,
   saveWorktreeMeta,
+  recordBase,
   sanitizeBranchForDir,
 } from "../core/worktree.js";
 import { applyFileRules } from "../core/files.js";
@@ -67,6 +68,8 @@ export const createCommand = new Command("create")
     console.log(`Creating worktree at ${worktreePath}...`);
     try {
       createWorktree(worktreePath, branch, startRef);
+      // Remember the base so `remove` can verify the branch was merged into it.
+      recordBase(branch, opts.from);
     } catch {
       // Branch might already exist — try adding without -b
       console.log(`Branch '${branch}' may already exist, trying to attach...`);
