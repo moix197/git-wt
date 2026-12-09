@@ -16,4 +16,10 @@ describe("commands/remove", () => {
     const opt = removeCommand.options.find((o) => o.long === "--force");
     expect(opt).toBeDefined();
   });
+
+  it("has --yes / -y option", () => {
+    const opt = removeCommand.options.find((o) => o.long === "--yes");
+    expect(opt).toBeDefined();
+    expect(opt?.short).toBe("-y");
+  });
 });

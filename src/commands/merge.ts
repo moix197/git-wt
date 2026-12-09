@@ -116,9 +116,8 @@ export const mergeCommand = new Command("merge")
 
     // Optionally remove the worktree (and the now-merged branch)
     if (opts.remove) {
-      const { removeCommand } = await import("./remove.js");
-      await removeCommand.parseAsync([
-        "node", "git-wt", branch, "--force", "--delete-branch",
-      ]);
+      // Checks still apply (worktree must be clean and merged into the target).
+      const { performRemove } = await import("./remove.js");
+      await performRemove(branch, { yes: true, deleteBranch: true, base: target });
     }
   });
