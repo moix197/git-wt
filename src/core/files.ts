@@ -96,7 +96,7 @@ export function applyFileRules(
       } else if (rule.strategy === "symlink") {
         safeSymlink(source, dest);
         if (fs.statSync(source).isDirectory()) {
-          ensureLinkIgnored(worktreePath, relPath);
+          ensureLinkIgnored(repoRoot, worktreePath, relPath);
         }
       }
     }
@@ -104,40 +104,59 @@ export function applyFileRules(
 }
 
 /**
- * Make sure a directory link created in the worktree does not show up as
- * untracked. An ignore rule with a trailing slash (`data/`) only matches
- * directories and git may see a junction/symlink as a non-directory. If git
- * does not already ignore (or track) the path, append `/<path>` to the shared
- * `info/exclude` (it lives in the common dir, so it applies to ALL worktrees).
- * Idempotent. Returns true if the exclude file was modified.
+ * Escape a literal path for use in a gitignore/exclude line: every glob
+ * character, `#`, `!`, space and backslash gets a backslash, so the line
+ * matches exactly that path and nothing else (and is never a comment or a
+ * negation).
  */
-export function ensureLinkIgnored(worktreePath: string, relPath: string): boolean {
-  const rel = relPath.split(path.sep).join("/");
-  const git = (args: string[]) => exec("git", ["-C", worktreePath, ...args]);
+export function escapeIgnorePattern(rel: string): string {
+  return rel.replace(/[\\*?[\]!# ]/g, (c) => `\\${c}`);
+}
 
+/**
+ * Keep a directory link created in the worktree from showing up as untracked
+ * in the one case where that can happen even though the user already ignores
+ * the path: a trailing-slash rule (`data/`) only matches directories, and git
+ * may treat a symlink as a non-directory.
+ *
+ * `info/exclude` lives in the COMMON dir, so an entry hides the path in the
+ * main checkout and in every worktree. It is therefore written only when the
+ * path is already ignored in the MAIN checkout (so it can hide nothing new)
+ * and yet shows as untracked in this worktree. A path that is not ignored in
+ * main is never excluded: its link stays visible in `git status`, and the
+ * `remove` dirty check skips content under links instead.
+ * Idempotent and CRLF-tolerant. Returns true if the exclude file was modified.
+ */
+export function ensureLinkIgnored(mainRoot: string, worktreePath: string, relPath: string): boolean {
+  const rel = relPath.split(path.sep).join("/");
+  const git = (cwd: string, args: string[]) => exec("git", ["-C", cwd, ...args]);
+
+  // 1. Must be ignored in the main checkout (exit 0 = ignored; tracked paths are never reported).
   try {
-    git(["check-ignore", "-q", "--", rel]);
-    return false; // already ignored
+    git(mainRoot, ["check-ignore", "-q", "--", rel]);
   } catch {
-    // exit 1 = not ignored; fall through
+    return false;
   }
+
+  // 2. Must actually show as untracked in the worktree.
   try {
-    if (git(["ls-files", "--", rel])) return false; // tracked: not an untracked problem
+    const untracked = git(worktreePath, ["ls-files", "--others", "--exclude-standard", "--directory", "--", rel]);
+    if (!untracked) return false;
   } catch {
-    // ignore
+    return false;
   }
 
   let excludeFile: string;
   try {
     excludeFile = path.resolve(
       worktreePath,
-      git(["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]),
+      git(worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]),
     );
   } catch {
     return false;
   }
 
-  const line = `/${rel}`;
+  const line = `/${escapeIgnorePattern(rel)}`;
   const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, "utf-8") : "";
   if (existing.split(/\r?\n/).includes(line)) return false;
 

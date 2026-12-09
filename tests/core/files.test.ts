@@ -126,50 +126,104 @@ describe("core/files", () => {
 });
 
 import { execFileSync } from "node:child_process";
-import { ensureLinkIgnored } from "../../src/core/files.js";
+import { ensureLinkIgnored, escapeIgnorePattern } from "../../src/core/files.js";
+
+describe("escapeIgnorePattern", () => {
+  it("escapes comment/negation markers, glob characters, spaces and backslashes", () => {
+    expect(escapeIgnorePattern("data")).toBe("data");
+    expect(escapeIgnorePattern(".suite/verified")).toBe(".suite/verified");
+    expect(escapeIgnorePattern("#a")).toBe("\\#a");
+    expect(escapeIgnorePattern("!a")).toBe("\\!a");
+    expect(escapeIgnorePattern("a*b?c[d]")).toBe("a\\*b\\?c\\[d\\]");
+    expect(escapeIgnorePattern("my dir ")).toBe("my\\ dir\\ ");
+    expect(escapeIgnorePattern("a\\b")).toBe("a\\\\b");
+  });
+});
 import { createMockGitRepo } from "../helpers/mock-git.js";
 
 describe("core/files directory symlink rules (real git)", () => {
-  it("links a nested gitignored dir, creating parents; status stays clean; exclude fallback is idempotent", () => {
-    const repo = createMockGitRepo("files-link-");
-    const wt = path.join(repo.root, "..", path.basename(repo.root) + "--wt");
-    try {
-      createFileStructure(repo.repoRoot, { ".gitignore": ".suite/verified/\ndata/\n" });
-      repo.git("add", ".");
-      repo.git("commit", "-m", "ignore");
-      createFileStructure(repo.repoRoot, {
-        ".suite/verified/v.txt": "v",
-        "data/d.txt": "d",
-        "shared/s.txt": "not-ignored",
-      });
-      repo.git("worktree", "add", wt, "-b", "feat");
-      applyFileRules(
-        [
-          { pattern: ".suite/verified", strategy: "symlink" },
-          { pattern: "data", strategy: "symlink" },
-          { pattern: "shared", strategy: "symlink" },
-        ],
-        repo.repoRoot,
-        wt,
-      );
-      for (const rel of [".suite/verified", "data", "shared"]) {
-        expect(fs.lstatSync(path.join(wt, rel)).isSymbolicLink()).toBe(true);
-      }
-      expect(fs.readFileSync(path.join(wt, "data/d.txt"), "utf-8")).toBe("d");
-      const status = execFileSync("git", ["-C", wt, "status", "--porcelain"], { encoding: "utf-8" });
-      expect(status.trim()).toBe("");
+  let repo: ReturnType<typeof createMockGitRepo>;
+  let wt: string;
+  const status = () =>
+    execFileSync("git", ["-C", wt, "status", "--porcelain", "-uall"], { encoding: "utf-8" }).trim();
+  const excludePath = () => path.join(repo.repoRoot, ".git/info/exclude");
+  const readExclude = () => (fs.existsSync(excludePath()) ? fs.readFileSync(excludePath(), "utf-8") : "");
 
-      // `shared` was NOT gitignored, so the exclude fallback must have fired exactly once
-      const exclude = fs.readFileSync(path.join(repo.repoRoot, ".git/info/exclude"), "utf-8");
-      expect(exclude.split("\n").filter((l) => l === "/shared")).toHaveLength(1);
-      expect(exclude).not.toContain("/data");
-      expect(ensureLinkIgnored(wt, "shared")).toBe(false); // idempotent
-      const again = fs.readFileSync(path.join(repo.repoRoot, ".git/info/exclude"), "utf-8");
-      expect(again).toBe(exclude);
-    } finally {
-      try { repo.git("worktree", "remove", "--force", wt); } catch { /* ignore */ }
-      fs.rmSync(wt, { recursive: true, force: true });
-      repo.cleanup();
+  beforeEach(() => {
+    repo = createMockGitRepo("files-link-");
+    wt = path.join(repo.root, "..", path.basename(repo.root) + "--wt");
+  });
+  afterEach(() => {
+    try { repo.git("worktree", "remove", "--force", wt); } catch { /* ignore */ }
+    fs.rmSync(wt, { recursive: true, force: true });
+    repo.cleanup();
+  });
+
+  it("links nested gitignored dirs (creating parents) and never excludes a path that is not ignored in main", () => {
+    createFileStructure(repo.repoRoot, { ".gitignore": ".suite/verified/\ndata/\n" });
+    repo.git("add", ".");
+    repo.git("commit", "-m", "ignore");
+    createFileStructure(repo.repoRoot, {
+      ".suite/verified/v.txt": "v",
+      "data/d.txt": "d",
+      "shared/s.txt": "not-ignored",
+    });
+    const before = readExclude();
+    repo.git("worktree", "add", wt, "-b", "feat");
+    applyFileRules(
+      [
+        { pattern: ".suite/verified", strategy: "symlink" },
+        { pattern: "data", strategy: "symlink" },
+        { pattern: "shared", strategy: "symlink" },
+      ],
+      repo.repoRoot,
+      wt,
+    );
+    for (const rel of [".suite/verified", "data", "shared"]) {
+      expect(fs.lstatSync(path.join(wt, rel)).isSymbolicLink()).toBe(true);
     }
+    expect(fs.readFileSync(path.join(wt, "data/d.txt"), "utf-8")).toBe("d");
+    // `shared` is not ignored in main: the shared exclude file must stay untouched,
+    // so `shared/` work in main and other worktrees stays visible.
+    expect(readExclude()).toBe(before);
+    expect(ensureLinkIgnored(repo.repoRoot, wt, "shared")).toBe(false);
+    expect(readExclude()).toBe(before);
+    expect(repo.git("status", "--porcelain", "-uall")).toContain("shared/s.txt");
+    // ignored dirs never show up, linked or not
+    expect(status()).not.toMatch(/data|\.suite/);
+  });
+
+  it("falls back to an escaped, idempotent, CRLF-tolerant exclude entry only when ignored in main but untracked in the worktree", () => {
+    const odd = "#odd !dir [1]";
+    // The worktree's committed .gitignore does not know the dir; main's working copy does.
+    repo.git("commit", "--allow-empty", "-m", "base");
+    repo.git("worktree", "add", wt, "-b", "feat");
+    createFileStructure(repo.repoRoot, { ".gitignore": "*odd*\n", [`${odd}/x.txt`]: "x" });
+    expect(() => repo.git("check-ignore", "-q", "--", odd)).not.toThrow();
+    fs.symlinkSync(
+      path.join(repo.repoRoot, odd),
+      path.join(wt, odd),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    expect(status()).toContain("odd");
+
+    fs.mkdirSync(path.dirname(excludePath()), { recursive: true });
+    fs.writeFileSync(excludePath(), "# existing\r\n*.tmp\r\n");
+    expect(ensureLinkIgnored(repo.repoRoot, wt, odd)).toBe(true);
+    const ex = readExclude();
+    expect(ex.startsWith("# existing\r\n*.tmp\r\n")).toBe(true);
+    expect(ex).toContain("/\\#odd\\ \\!dir\\ \\[1\\]\n");
+    expect(status()).toBe("");
+    // a sibling with a similar name is NOT hidden by the escaped pattern
+    fs.mkdirSync(path.join(wt, "#odd !dir [1]x"));
+    fs.writeFileSync(path.join(wt, "#odd !dir [1]x", "keep.txt"), "k");
+    expect(status()).toContain("[1]x/keep.txt");
+
+    // idempotent, also when the existing entry ends in CRLF
+    expect(ensureLinkIgnored(repo.repoRoot, wt, odd)).toBe(false);
+    fs.writeFileSync(excludePath(), ex.replace(/\n/g, "\r\n").replace(/\r\r\n/g, "\r\n"));
+    const crlf = readExclude();
+    expect(ensureLinkIgnored(repo.repoRoot, wt, odd)).toBe(false);
+    expect(readExclude()).toBe(crlf);
   });
 });
