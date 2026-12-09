@@ -48,7 +48,7 @@ git-wt create my-feature --from develop --local --port 3500
 
 What happens:
 1. Creates the worktree at `../<repo>--<branch>/` (sibling directory)
-2. Copies `.env` files, symlinks `.vscode/`
+2. Applies the file rules: copies `.env` files, links `.vscode/`, `.claude/` and `CLAUDE.md` from the main checkout — but only paths that are **not tracked** in the worktree (see [Configuration](#configuration))
 3. Allocates a unique port and rewrites `PORT`/`WS_PORT` in `.env`
 4. Writes any configured unique env vars (e.g. `COMPOSE_PROJECT_NAME`) — see [Docker / Compose isolation](#docker--compose-isolation)
 5. Runs `{pm} install` (detected package manager)
@@ -83,7 +83,8 @@ git-wt merge my-feature --remove
 
 Safely remove a worktree. It **refuses** (exit code 1, nothing deleted) when:
 
-- the worktree has uncommitted changes, including untracked files (anything inside a symlinked/junctioned directory does not count: it belongs to the link target, which is never touched),
+- the worktree has uncommitted changes, including untracked files (anything inside a symlinked/junctioned directory does not count: it belongs to the link target, which is never touched; `symlink` rules only ever link paths that are untracked in the worktree, so no tracked file of the worktree lives in a link target),
+- the worktree has initialised submodules: git keeps a worktree's submodule repositories inside its registration (`.git/worktrees/<id>/modules/<name>`), which removal deletes, so submodule commits that were not pushed would be lost. Push them first, then use `--force` (`git worktree remove` refuses such worktrees too),
 - the worktree's `.git` file points at its registration but git cannot read it, so its changes cannot be checked,
 - the worktree is locked (`git worktree lock`), or
 - the branch has commits that are not merged into its base branch.
@@ -100,15 +101,15 @@ If the directory is already gone, only its registration is dropped. If the regis
 
 Each registration is identified by its path as written, without following links (8.3 short names, case and separators do not matter): an entry whose path reaches another worktree's directory through a junction can never be mistaken for that worktree, and dropping a registration only ever deletes that entry's own `.git/worktrees/<id>` directory.
 
-**What gets deleted:** everything in the worktree directory, **including gitignored files** such as build output, caches or a copied `.env`. Ignored files are not counted as "uncommitted changes", so `remove --yes` deletes them without asking; keep anything you need outside the worktree or in a linked directory. Linked directories (junctions/symlinks created by `symlink` rules, or your own) are only **unlinked**: their targets and contents are never deleted.
+**What gets deleted:** everything in the worktree directory, **including gitignored files** such as build output, caches or a copied `.env`, and the worktree's registration (with any submodule repositories in it, see above). Ignored files are not counted as "uncommitted changes", so `remove --yes` deletes them without asking; keep anything you need outside the worktree or in a linked directory. Linked directories (junctions/symlinks created by `symlink` rules, or your own) are only **unlinked** by `remove`: their targets and contents are never deleted. (This is about `git-wt remove`; git commands you run inside the worktree are covered by the rule that tracked paths are never linked, see [Configuration](#configuration).)
 
 The base is the `--from` ref recorded at create time (`git config branch.<name>.gitwt-base`). For worktrees created before that existed it falls back to the stored metadata, then the config `baseBranch`, then `origin/HEAD`, then `main`/`master`. A branch with no new commits counts as merged. `--force` bypasses the overridable checks.
 
 Removal order: every `node_modules` (root and nested) is deleted directly, remaining junctions/symlinks are unlinked (never followed; a link target is never deleted or emptied), then the directory and the git worktree registration are removed. Only this worktree's registration is dropped (its own `.git/worktrees/<id>` entry, found by path as described above; `git worktree remove` is not used because it matches entries by resolved path); other stale registrations are left for you (`git worktree prune` would drop them all). Runs any configured `preRemove` hooks first (in a verified worktree only; not again when resuming an interrupted removal). Success is reported only after checking that both the directory and the registration are gone.
 
-If deletion fails part-way (on Windows typically `EBUSY`/`EPERM` because an editor, terminal or dev server holds a file or directory), `remove` exits 1 with the error and no stack trace. Part of the worktree may already be gone; link targets are untouched. Close the program holding it and re-run the command it prints, `git-wt remove <branch> --force` (plus `--delete-branch` if the first run had it): re-running is safe, since the safety checks passed before anything was deleted.
+If deletion fails part-way (on Windows typically `EBUSY`/`EPERM` because an editor, terminal or dev server holds a file or directory), `remove` exits 1 with the error and no stack trace. Part of the worktree may already be gone; link targets are untouched. Close the program holding it and re-run the same command (it prints it). The re-run checks the worktree again: if the worktree is refused as having uncommitted changes because the removal was interrupted part-way (files it had already deleted show as deleted), check the list it prints — `--force` discards whatever is left in the worktree, including anything added since the first attempt.
 
-How a re-run knows: once every check has passed, just before deleting anything, `remove` writes a marker file `gitwt-removing` into the worktree's own `.git/worktrees/<id>` directory; it disappears with the registration on success. While the marker exists, `remove <branch> --force` finishes the job even though the directory no longer looks like a worktree (no `.git`, files missing); without `--force` it refuses and prints that command. The identity checks above (foreign `.git`, links, nested worktrees) still apply on a re-run. Without a marker, a directory with no `.git` is never deleted, `--force` included.
+When the `.git` file itself was already deleted, git can no longer describe the remains. For that case, once every check has passed and just before deleting anything, `remove` writes a marker file `gitwt-removing` into the worktree's own `.git/worktrees/<id>` directory; it disappears with the registration on success. The marker is honoured **only** for remains without a usable `.git`: then `remove <branch> --force` finishes the job; without `--force` it refuses and prints that command. If the worktree is still intact (git can read it, e.g. the failure happened before `.git` was reached, or the worktree was moved with `git worktree move`), the marker is ignored and cleared and the normal checks run — `--force` then means what it always means. The identity checks above (foreign `.git`, links, nested worktrees) still apply on a re-run. Without a marker, a directory with no `.git` is never deleted, `--force` included.
 
 ```bash
 # Interactive confirmation (only when stdin is a TTY)
@@ -126,7 +127,7 @@ git-wt remove my-feature --delete-branch
 
 If stdin is not a TTY (CI, scripts, Claude Code sessions) the prompt is skipped automatically, as with `--yes`. Running `remove` from inside the worktree being removed is refused with an error (the directory is in use, notably on Windows); run it from the main checkout or any other directory.
 
-`merge` checks the feature worktree the same way as `remove`: if the directory at its path is not this repository's worktree for that branch, it runs no git command there and exits 1. The target worktree (where `--pull` and the fast-forward run) must be the main checkout or pass the same check, and immediately before every git command that changes a checkout, `merge` verifies that git resolves that directory to itself, in this repository, with the expected branch checked out. Otherwise (for example a target worktree whose `.git` is missing, where `git -C` would silently act on the parent repository) it refuses and changes nothing more.
+`merge` checks the feature worktree the same way as `remove`: if the directory at its path is not this repository's worktree for that branch, it runs no git command there and exits 1. The target worktree (where `--pull` and the fast-forward run) must be the main checkout or pass the same check, and immediately before every git command that changes a checkout, `merge` verifies that git resolves that directory to itself, in this repository, with the expected branch checked out. Otherwise (for example a target worktree whose `.git` is missing, where `git -C` would silently act on the parent repository) it refuses and changes nothing more. This is a check made just before each command, not a lock: a directory replaced in the moment between the check and the git command is not detected.
 
 `git-wt merge --remove` removes the worktree (and branch) after a successful merge; the clean/merged checks still apply. `merge` itself never prompts. If you run it from inside the feature worktree, the merge still happens and exits 0, but removal is skipped with a message telling you to run `git-wt remove <branch> --delete-branch` from the main checkout.
 
@@ -166,7 +167,13 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
 
   // File handling rules. If you set "files" it FULLY REPLACES the defaults
   // (no merging) - the defaults also symlink CLAUDE.md and .claude.
-  // Use [] for no rules. A "symlink" rule on a directory (e.g. "data" or the
+  // Use [] for no rules. Rules only apply to paths that are NOT tracked in
+  // the new worktree (checked with `git ls-files`): a match that is tracked
+  // (or contains tracked files) is skipped with a warning, for "copy" and
+  // "symlink" alike, and the worktree keeps its own checked-out copy. Linking
+  // a tracked path would let git commands in the worktree (checkout, stash,
+  // clean, commit -a) act on the main checkout's files; copying one would
+  // make the fresh worktree dirty. A "symlink" rule on a directory (e.g. "data" or the
   // nested ".suite/verified") creates a junction (Windows) / symlink to the
   // main checkout's directory, creating parent dirs as needed. Gitignore the
   // directory (e.g. "data/") to keep the link out of `git status`. Only if the
@@ -225,13 +232,15 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
 
 ### Defaults (zero-config)
 
+**Behaviour change:** earlier versions replaced a tracked `.vscode/`, `.claude/` or `CLAUDE.md` in the new worktree with a link to the main checkout. Now every rule skips paths that are tracked in the worktree (with a warning), so in repositories that commit those, each worktree keeps its own checked-out copy and nothing is shared. Untracked or gitignored paths are still copied/linked as before. A `copy` rule over a tracked path (e.g. a committed `.env.example` matched by `.env.*`) is skipped the same way.
+
 | What | Strategy | Why |
 |------|----------|-----|
 | `.env` (root) | **copy** | Secrets + port values; each worktree gets its own |
 | `.env.*` (root) | **copy** | Catches `.env.local`, `.env.docker`, etc. |
 | `apps/*/.env*` | **copy** | Per-app env files in monorepo apps |
-| `.vscode/` | **symlink** | IDE settings stay consistent across worktrees |
-| `CLAUDE.md`, `.claude/` | **symlink** | Claude Code settings shared (replace via your own `files` list) |
+| `.vscode/` | **symlink** | IDE settings stay consistent across worktrees (only if untracked) |
+| `CLAUDE.md`, `.claude/` | **symlink** | Claude Code settings shared (only if untracked; replace via your own `files` list) |
 | `node_modules/` | **reinstall** | Lockfile makes it deterministic; symlinks would break hoisting |
 | `.turbo/`, `.next/` | **ignore** | Auto-regenerated on first run |
 
