@@ -235,48 +235,59 @@ function checkIgnored(dir: string, rel: string): boolean | undefined {
 }
 
 /**
+ * True only if git positively says the main checkout ignores `rel` (forward
+ * slashes); a directory is also asked as `rel/`, which a `dir/` pattern
+ * matches whatever the entry is.
+ */
+function ignoredInMain(repoRoot: string, rel: string, isDir?: boolean): boolean {
+  if (isDir === undefined) {
+    try {
+      isDir = fs.statSync(path.join(repoRoot, rel)).isDirectory();
+    } catch {
+      isDir = false;
+    }
+  }
+  return checkIgnored(repoRoot, rel) === true || (isDir && checkIgnored(repoRoot, `${rel}/`) === true);
+}
+
+/**
  * Why a `symlink` rule must not link `rel` (forward slashes) into the
  * worktree, or null if it may. A link is only safe while git in the worktree
- * never writes or deletes through it: the path must not be tracked by any
- * commit, nor a parent directory of it tracked as a file by one
- * (checkout/reset/rebase would write into or delete the main checkout's copy)
- * and must be ignored (else `add -A` stages main's files and `reset --hard` or
- * `stash` deletes them through the link).
- * The ignore test here is a pre-check, made before anything is created:
- * ignored in the worktree (asked as `rel/` for a directory, since a `dir/`
- * pattern does not match a path that does not exist yet) or in the main
- * checkout (the exclude fallback may then cover it). The caller still checks
- * the created link with `checkIgnored` and removes it if that fails.
+ * never writes or deletes through it: the path must be ignored (else `add -A`
+ * stages main's files and `reset --hard` or `stash` deletes them through the
+ * link), and no commit may track it, or have one of its parent directories as
+ * a file (checkout/reset/rebase to it would write into or delete the main
+ * checkout's copy).
+ * Ignored means ignored in the MAIN checkout (asked as `rel/` for a directory
+ * too, so a `dir/` pattern matches whatever the source is). What the
+ * worktree's current branch ignores does not count: the worktree can check
+ * out any other branch. The caller then always adds an exact exclude line
+ * (shared by every worktree and branch) for the link, which can hide nothing
+ * main does not already ignore, and checks the created link with
+ * `checkIgnored` in the worktree, removing it if that fails.
  */
 function linkRefusal(repoRoot: string, worktreePath: string, rel: string, isDir: boolean): string | null {
-  const possiblyIgnored =
-    checkIgnored(worktreePath, isDir ? `${rel}/` : rel) === true || checkIgnored(repoRoot, rel) === true;
-  if (!possiblyIgnored) return NOT_IGNORED;
+  if (!ignoredInMain(repoRoot, rel, isDir)) return NOT_IGNORED;
+  const short = (commit: string) => {
+    try {
+      return exec("git", ["-C", worktreePath, "rev-parse", "--short", commit]);
+    } catch {
+      return commit;
+    }
+  };
   const commit = trackedInHistory(worktreePath, rel);
   if (commit === undefined) return "could not check with git whether any commit tracks it, so it was not linked.";
   if (commit) {
-    let short = commit;
-    try {
-      short = exec("git", ["-C", worktreePath, "rev-parse", "--short", commit]);
-    } catch {
-      // keep the full id
-    }
     return (
-      `commit ${short} tracks it (or something under it), so it was not linked: ` +
+      `commit ${short(commit)} tracks it (or something under it), so it was not linked: ` +
       `checking out or resetting to such a commit in the worktree would write into the main checkout's copy.`
     );
   }
   const parent = ancestorTrackedAsNonDir(worktreePath, rel);
   if (parent === undefined) return "could not check with git whether any commit tracks a parent directory of it as a file, so it was not linked.";
   if (parent) {
-    let short = parent.commit;
-    try {
-      short = exec("git", ["-C", worktreePath, "rev-parse", "--short", parent.commit]);
-    } catch {
-      // keep the full id
-    }
     return (
-      `commit ${short} adds, changes or removes '${parent.ancestor}' as a file (not a directory), so it was not linked: ` +
+      `commit ${short(parent.commit)} adds, changes or removes '${parent.ancestor}' as a file (not a directory), so it was not linked: ` +
       `checking out a commit that has it as a file would delete the main checkout's copy through the link.`
     );
   }
@@ -284,7 +295,7 @@ function linkRefusal(repoRoot: string, worktreePath: string, rel: string, isDir:
 }
 
 const NOT_IGNORED =
-  "it is not gitignored, so it was not linked (git commands in the worktree would act on the main checkout's files through the link). Add it to .gitignore to share it.";
+  "it is not gitignored in the main checkout, so it was not linked (git commands in the worktree would act on the main checkout's files through the link). Add it to .gitignore in the main checkout to share it.";
 
 /**
  * Apply file rules: copy or symlink files from main worktree to new worktree.
@@ -292,9 +303,12 @@ const NOT_IGNORED =
  * Only paths that are NOT tracked in the worktree are ever copied or linked
  * (checked per match with `git ls-files`): a tracked path keeps the copy that
  * `git worktree add` checked out, and the rule is skipped with a warning.
- * A `symlink` rule additionally needs the path to be gitignored in the
- * worktree and never tracked by any commit reachable from any ref (see
- * linkRefusal); otherwise it is skipped with a warning and nothing is created.
+ * A `symlink` rule additionally needs the path to be gitignored in the main
+ * checkout, never tracked by any commit reachable from any ref or reflog, and
+ * no parent directory of it tracked as a file by one (see linkRefusal);
+ * otherwise it is skipped with a warning and nothing is created. A created
+ * link gets an exact `info/exclude` line and is kept only if git then
+ * positively reports it ignored in the worktree.
  *
  * Nothing is ever written, deleted, copied or linked at a destination that is
  * reached through a link: once an earlier rule linked `apps`, `apps/web/data`
@@ -361,14 +375,25 @@ export function applyFileRules(
             continue;
           }
           safeSymlink(source, dest, worktreePath);
-          ensureLinkIgnored(repoRoot, worktreePath, relPath);
-          // The created entry itself must be ignored in the worktree (a junction
-          // counts as a directory for `dir/` patterns on Windows; a Unix symlink
-          // may not). If not, take it away again: only the entry we just created
-          // is unlinked, never anything through it.
-          if (checkIgnored(worktreePath, shown) !== true) {
-            const st = fs.lstatSync(dest);
-            if (st.isSymbolicLink() || st.isFile()) fs.unlinkSync(dest);
+          // The created entry must end up positively ignored in the worktree:
+          // the exact exclude line (on every branch), then `check-ignore` on
+          // the entry itself. Anything else, a failure included, takes it away
+          // again; only the entry we just created is unlinked, never anything
+          // through it.
+          let verified = false;
+          let failure: unknown;
+          try {
+            ensureLinkIgnored(repoRoot, worktreePath, relPath);
+            verified = checkIgnored(worktreePath, shown) === true;
+          } catch (err) {
+            failure = err;
+          } finally {
+            if (!verified) unlinkCreated(dest);
+          }
+          if (failure !== undefined) {
+            const msg = failure instanceof Error ? failure.message : String(failure);
+            console.warn(`Skipping '${shown}' (symlink): could not make the link ignored in the worktree (${msg}), so it was removed again.`);
+          } else if (!verified) {
             console.warn(`Skipping '${shown}' (symlink): ${NOT_IGNORED}`);
           }
         }
@@ -378,6 +403,17 @@ export function applyFileRules(
       }
     }
   }
+}
+
+/** Remove the link (or fallback file copy) that safeSymlink created at `dest`: unlink only, never recursing through it. */
+function unlinkCreated(dest: string): void {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(dest);
+  } catch {
+    return; // nothing there
+  }
+  if (st.isSymbolicLink() || st.isFile()) fs.unlinkSync(dest);
 }
 
 function copyIntoWorktree(source: string, dest: string, worktreePath: string, shown: string): void {
@@ -411,19 +447,21 @@ export function escapeIgnorePattern(rel: string): string {
 }
 
 /**
- * Keep a link created in the worktree from showing up as untracked in the
- * cases where that can happen even though the user already ignores the path:
- * the ignore rule is only in the main checkout's (uncommitted) .gitignore, not
- * on the worktree's branch; or a trailing-slash rule (`data/`) only matches
- * directories, and git may treat a symlink as a non-directory.
+ * Make a link created in the worktree ignored on EVERY branch the worktree may
+ * check out, not just the current one: an exact, anchored `/rel` line in
+ * `info/exclude`. A branch whose .gitignore lacks the path (an older branch,
+ * say) would otherwise see the link as untracked, and `add -A` + `reset
+ * --hard` or a checkout back would delete the main checkout's files through
+ * it. It also covers a trailing-slash rule (`data/`) that git may not apply
+ * to a symlink, which it can treat as a non-directory.
  *
- * `info/exclude` lives in the COMMON dir, so an entry hides the path in the
- * main checkout and in every worktree. It is therefore written only when the
- * path is already ignored in the MAIN checkout (so it can hide nothing new)
- * and yet shows as untracked in this worktree. A path that is not ignored in
- * main is never excluded (writing one hid real work in other worktrees);
- * applyFileRules then finds the link not ignored and removes it again.
- * Idempotent and CRLF-tolerant. Returns true if the exclude file was modified.
+ * `info/exclude` lives in the COMMON dir, so the line hides the path in the
+ * main checkout and in every worktree, on every branch. It is therefore
+ * written only when the path is already ignored in the MAIN checkout (so it
+ * can hide nothing of main's that is not hidden already); a path that is not
+ * ignored there is never excluded. Idempotent and CRLF-tolerant; the shared
+ * file is updated under its lock and replaced atomically. Returns true if the
+ * exclude file was modified. Throws if the file cannot be updated.
  */
 export function ensureLinkIgnored(mainRoot: string, worktreePath: string, relPath: string): boolean {
   const rel = relPath.split(path.sep).join("/");
@@ -431,20 +469,8 @@ export function ensureLinkIgnored(mainRoot: string, worktreePath: string, relPat
 
   if (!isOwnTop(mainRoot) || !isOwnTop(worktreePath)) return false;
 
-  // 1. Must be ignored in the main checkout (exit 0 = ignored; tracked paths are never reported).
-  try {
-    git(mainRoot, ["check-ignore", "-q", "--", rel]);
-  } catch {
-    return false;
-  }
-
-  // 2. Must actually show as untracked in the worktree.
-  try {
-    const untracked = git(worktreePath, ["ls-files", "--others", "--exclude-standard", "--directory", "--", rel]);
-    if (!untracked) return false;
-  } catch {
-    return false;
-  }
+  // Must be ignored in the main checkout (exit 0 = ignored; tracked paths are never reported).
+  if (!ignoredInMain(mainRoot, rel)) return false;
 
   let excludeFile: string;
   try {

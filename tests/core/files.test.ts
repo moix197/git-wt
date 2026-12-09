@@ -117,8 +117,10 @@ describe("core/files", () => {
       fs.mkdirSync(vscodeDir);
       fs.writeFileSync(path.join(vscodeDir, "settings.json"), "{}");
 
+      // Linked only if the main checkout (here ctx.root) ignores it.
+      execFileSync("git", ["init", "-q", ctx.root]);
+      fs.writeFileSync(path.join(ctx.root, ".gitignore"), ".vscode/\n");
       const dest = gitDir(path.join(ctx.root, "worktree"));
-      fs.writeFileSync(path.join(dest, ".gitignore"), ".vscode/\n");
 
       applyFileRules(
         [{ pattern: ".vscode", strategy: "symlink" }],
@@ -204,13 +206,16 @@ describe("core/files directory symlink rules (real git)", () => {
       expect(fs.lstatSync(path.join(wt, rel)).isSymbolicLink()).toBe(true);
     }
     expect(fs.readFileSync(path.join(wt, "data/d.txt"), "utf-8")).toBe("d");
+    // Each created link gets its exact exclude line (ignored on every branch).
+    const sep = before === "" || before.endsWith("\n") ? "" : "\n";
+    const after = `${before}${sep}/.suite/verified\n/data\n`;
+    expect(readExclude()).toBe(after);
     // `shared` is not ignored: git in the worktree would act on main's files through
-    // a link, so none is created; and the shared exclude file stays untouched, so
+    // a link, so none is created; and no exclude line is written for it, so
     // `shared/` work in main and other worktrees stays visible.
     expect(fs.existsSync(path.join(wt, "shared"))).toBe(false);
-    expect(readExclude()).toBe(before);
     expect(ensureLinkIgnored(repo.repoRoot, wt, "shared")).toBe(false);
-    expect(readExclude()).toBe(before);
+    expect(readExclude()).toBe(after);
     expect(repo.git("status", "--porcelain", "-uall")).toContain("shared/s.txt");
     // ignored dirs never show up, linked or not
     expect(status()).not.toMatch(/data|\.suite/);
@@ -297,7 +302,33 @@ describe("core/files directory symlink rules (real git)", () => {
     expect(ancestorTrackedAsNonDir(path.join(wt, ".."), "a/b/c")).toBeUndefined();
   });
 
-  it("falls back to an escaped, idempotent, CRLF-tolerant exclude entry only when ignored in main but untracked in the worktree", () => {
+  it("a link whose exclude update throws is removed again (unlink only) and the rule is skipped with a warning", () => {
+    repo.git("commit", "--allow-empty", "-m", "base");
+    createFileStructure(repo.repoRoot, { ".gitignore": "data/\n", "data/d.txt": "d" });
+    repo.git("worktree", "add", wt, "-b", "feat");
+    const real = fs.renameSync;
+    const renames = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (path.resolve(String(to)) === path.resolve(excludePath())) {
+        throw Object.assign(new Error("EIO: forced exclude failure"), { code: "EIO" });
+      }
+      return real(from, to);
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let warned = "";
+    try {
+      expect(() => applyFileRules([{ pattern: "data", strategy: "symlink" }], repo.repoRoot, wt)).not.toThrow();
+      warned = warn.mock.calls.join("\n");
+    } finally {
+      renames.mockRestore();
+      warn.mockRestore();
+    }
+    expect(warned).toMatch(/'data' \(symlink\): could not make the link ignored in the worktree \(EIO: forced exclude failure\)/);
+    expect(fs.existsSync(path.join(wt, "data"))).toBe(false);
+    expect(fs.readFileSync(path.join(repo.repoRoot, "data/d.txt"), "utf-8")).toBe("d");
+    expect(readExclude()).not.toMatch(/\/data/);
+  });
+
+  it("falls back to an escaped, idempotent, CRLF-tolerant exclude entry only when ignored in main", () => {
     const odd = "#odd !dir [1]";
     // The worktree's committed .gitignore does not know the dir; main's working copy does.
     repo.git("commit", "--allow-empty", "-m", "base");

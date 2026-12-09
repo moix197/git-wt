@@ -480,7 +480,7 @@ describe("file rules never replace a path that is tracked in the worktree", () =
   });
 });
 
-describe("symlink rules only link paths git ignores in the worktree", () => {
+describe("symlink rules only link paths git ignores in the main checkout", () => {
   const linkRules = { files: [...DEFAULT_CONFIG.files, { pattern: "data", strategy: "symlink" }, { pattern: ".suite/verified", strategy: "symlink" }] };
   const mainFiles = { "data/d.txt": "d", ".suite/verified/v.txt": "v", ".claude/settings.local.json": "local", ".vscode/s.json": "{}" };
   const mainIntact = (main: string) => {
@@ -495,9 +495,9 @@ describe("symlink rules only link paths git ignores in the worktree", () => {
     const wt = wtPath("feat");
     for (const p of ["data", ".suite/verified", ".claude", ".vscode"]) {
       expect(fs.existsSync(path.join(wt, p)), p).toBe(false);
-      expect(r.out).toContain(`'${p}' (symlink): it is not gitignored, so it was not linked`);
+      expect(r.out).toContain(`'${p}' (symlink): it is not gitignored in the main checkout, so it was not linked`);
     }
-    expect(r.out).toMatch(/add it to \.gitignore to share it/i);
+    expect(r.out).toMatch(/add it to \.gitignore in the main checkout to share it/i);
     expect(git(wt, "status", "--porcelain")).toBe("");
 
     fs.writeFileSync(path.join(wt, "new.txt"), "n");
@@ -580,6 +580,78 @@ describe("symlink rules only link paths git ignores in the worktree", () => {
     expect(fs.existsSync(path.join(wt, "data"))).toBe(false);
     git(wt, "checkout", "-q", "old");
     git(wt, "checkout", "-q", "feat");
+    mainIntact(main);
+  });
+
+  /** main ignores data/ and .suite/verified/ only from its second commit on; `old` is the first, which never tracked either. */
+  function setupOldBranch(name: string) {
+    const s = setup(name, linkRules);
+    git(s.main, "branch", "old");
+    fs.writeFileSync(path.join(s.main, ".gitignore"), "data/\n.suite/verified/\n");
+    git(s.main, "add", ".gitignore");
+    git(s.main, "commit", "-qm", "ignore data");
+    createFileStructure(s.main, mainFiles);
+    const r = s.create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = s.wtPath("feat");
+    expect(isLink(path.join(wt, "data"))).toBe(true);
+    expect(isLink(path.join(wt, ".suite/verified"))).toBe(true);
+    return { ...s, wt };
+  }
+
+  it("checking out an older branch that does not ignore the linked paths, add -A + commit, back: main intact", () => {
+    const { main, wt } = setupOldBranch("oldcommit");
+    expect(read(path.join(main, ".git/info/exclude"))).toMatch(/^\/data$/m);
+    expect(read(path.join(main, ".git/info/exclude"))).toMatch(/^\/\.suite\/verified$/m);
+    git(wt, "checkout", "-q", "old");
+    expect(git(wt, "status", "--porcelain", "-uall")).toBe("");
+    fs.writeFileSync(path.join(wt, "wip.txt"), "w");
+    git(wt, "add", "-A");
+    git(wt, "commit", "-qm", "wip");
+    expect(git(wt, "show", "--name-only", "--format=", "HEAD")).toBe("wip.txt");
+    git(wt, "checkout", "-q", "feat");
+    mainIntact(main);
+  });
+
+  it("checking out an older branch that does not ignore the linked paths, add -A + reset --hard: main intact", () => {
+    const { main, wt } = setupOldBranch("oldreset");
+    git(wt, "checkout", "-q", "old");
+    git(wt, "add", "-A");
+    git(wt, "reset", "--hard");
+    mainIntact(main);
+    git(wt, "checkout", "-q", "feat");
+    mainIntact(main);
+  });
+
+  it("ignored on the worktree's branch but not in the main checkout: not linked, and nothing written to info/exclude", () => {
+    const { main, create, wtPath } = setup("branchonly", linkRules, { ".gitignore": "data/\n.suite/verified/\n" });
+    createFileStructure(main, mainFiles);
+    fs.writeFileSync(path.join(main, ".gitignore"), "# nothing ignored here\n");
+    const exclude = path.join(main, ".git/info/exclude");
+    const before = fs.existsSync(exclude) ? read(exclude) : "";
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    for (const p of ["data", ".suite/verified"]) {
+      expect(fs.existsSync(path.join(wt, p)), p).toBe(false);
+      expect(r.out).toContain(`'${p}' (symlink): it is not gitignored in the main checkout, so it was not linked`);
+    }
+    expect(fs.existsSync(exclude) ? read(exclude) : "").toBe(before);
+    expect(git(main, "status", "--porcelain", "-uall")).toContain("data/d.txt");
+  });
+
+  it("the exclude line is written once across repeated and parallel creates, keeping the user's lines", async () => {
+    const { main, create, base } = setup("exclonce", linkRules, { ".gitignore": "data/\n.suite/verified/\n" });
+    createFileStructure(main, mainFiles);
+    const exclude = path.join(main, ".git/info/exclude");
+    fs.writeFileSync(exclude, "# user\r\n*.tmp\r\n");
+    for (const b of ["s1", "s2"]) {
+      const r = create(b);
+      expect(r.code, r.out).toBe(0);
+    }
+    const rs = await Promise.all(["p1", "p2", "p3"].map((b) => runAsync(main, "create", b, "--from", base, "--local")));
+    for (const r of rs) expect(r.code, r.out).toBe(0);
+    expect(read(exclude)).toBe("# user\r\n*.tmp\r\n/data\n/.suite/verified\n");
     mainIntact(main);
   });
 

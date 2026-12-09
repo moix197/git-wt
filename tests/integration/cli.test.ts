@@ -360,7 +360,7 @@ describe("git-wt CLI data-loss regressions (real fs/git)", () => {
 
     const c = run(main, "create", "feat", "--from", base, "--local");
     expect(c.code, c.out).toBe(0);
-    expect(c.out).toMatch(/'shared' \(symlink\): it is not gitignored, so it was not linked/);
+    expect(c.out).toMatch(/'shared' \(symlink\): it is not gitignored in the main checkout, so it was not linked/);
     const feat = path.join(root, "repo--feat");
     expect(fs.existsSync(path.join(feat, "shared"))).toBe(false);
     const exclude = path.join(main, ".git/info/exclude");
