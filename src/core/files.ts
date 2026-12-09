@@ -154,6 +154,28 @@ function literalPathspec(rel: string): string {
   return `:(${magic})${rel}`;
 }
 
+/**
+ * The first commit reachable from any ref (branches, tags, stash, every
+ * worktree's HEAD) that has anything at or under `rel` in its tree, "" if no
+ * commit ever had, undefined if git cannot tell. A directory linked into the
+ * worktree is written through by any checkout/reset/rebase/merge that moves
+ * to such a commit, so such a path must never be linked.
+ * `--full-history`: without it, a path added on a merged side branch and gone
+ * again at the merge is pruned by history simplification and missed.
+ */
+export function trackedInHistory(worktreePath: string, rel: string): string | undefined {
+  if (!isOwnTop(worktreePath)) return undefined;
+  try {
+    return exec(
+      "git",
+      ["-C", worktreePath, "rev-list", "--all", "--full-history", "-1", "--", literalPathspec(rel)],
+      { env: pathspecEnv() },
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 /** `git check-ignore` for `rel` in `dir`: true/false, undefined if git cannot tell. */
 function checkIgnored(dir: string, rel: string): boolean | undefined {
   if (!isOwnTop(dir)) return undefined;
@@ -168,9 +190,10 @@ function checkIgnored(dir: string, rel: string): boolean | undefined {
 /**
  * Why a `symlink` rule must not link `rel` (forward slashes) into the
  * worktree, or null if it may. A link is only safe while git in the worktree
- * never writes or deletes through it: the path must be ignored (else `add -A`
- * stages main's files and `reset --hard` or `stash` deletes them through the
- * link).
+ * never writes or deletes through it: the path must not be tracked by any
+ * commit (checkout/reset/rebase would write into the main checkout's copy)
+ * and must be ignored (else `add -A` stages main's files and `reset --hard` or
+ * `stash` deletes them through the link).
  * The ignore test here is a pre-check, made before anything is created:
  * ignored in the worktree (asked as `rel/` for a directory, since a `dir/`
  * pattern does not match a path that does not exist yet) or in the main
@@ -180,7 +203,22 @@ function checkIgnored(dir: string, rel: string): boolean | undefined {
 function linkRefusal(repoRoot: string, worktreePath: string, rel: string, isDir: boolean): string | null {
   const possiblyIgnored =
     checkIgnored(worktreePath, isDir ? `${rel}/` : rel) === true || checkIgnored(repoRoot, rel) === true;
-  return possiblyIgnored ? null : NOT_IGNORED;
+  if (!possiblyIgnored) return NOT_IGNORED;
+  const commit = trackedInHistory(worktreePath, rel);
+  if (commit === undefined) return "could not check with git whether any commit tracks it, so it was not linked.";
+  if (commit) {
+    let short = commit;
+    try {
+      short = exec("git", ["-C", worktreePath, "rev-parse", "--short", commit]);
+    } catch {
+      // keep the full id
+    }
+    return (
+      `commit ${short} tracks it (or something under it), so it was not linked: ` +
+      `checking out or resetting to such a commit in the worktree would write into the main checkout's copy.`
+    );
+  }
+  return null;
 }
 
 const NOT_IGNORED =
@@ -193,8 +231,8 @@ const NOT_IGNORED =
  * (checked per match with `git ls-files`): a tracked path keeps the copy that
  * `git worktree add` checked out, and the rule is skipped with a warning.
  * A `symlink` rule additionally needs the path to be gitignored in the
- * worktree (see linkRefusal); otherwise it is skipped with a warning and
- * nothing is created.
+ * worktree and never tracked by any commit reachable from any ref (see
+ * linkRefusal); otherwise it is skipped with a warning and nothing is created.
  *
  * Nothing is ever written, deleted, copied or linked at a destination that is
  * reached through a link: once an earlier rule linked `apps`, `apps/web/data`

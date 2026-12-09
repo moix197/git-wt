@@ -147,7 +147,7 @@ describe("core/files", () => {
   });
 });
 
-import { ensureLinkIgnored, escapeIgnorePattern } from "../../src/core/files.js";
+import { ensureLinkIgnored, escapeIgnorePattern, trackedInHistory } from "../../src/core/files.js";
 
 describe("escapeIgnorePattern", () => {
   it("escapes comment/negation markers, glob characters, spaces and backslashes", () => {
@@ -214,6 +214,26 @@ describe("core/files directory symlink rules (real git)", () => {
     expect(repo.git("status", "--porcelain", "-uall")).toContain("shared/s.txt");
     // ignored dirs never show up, linked or not
     expect(status()).not.toMatch(/data|\.suite/);
+  });
+
+  it("trackedInHistory finds a file at the path, files under it (any case, any ref, merged-away side branches) and nothing for a never-tracked path", () => {
+    repo.git("commit", "--allow-empty", "-m", "base");
+    repo.git("checkout", "-q", "-b", "side");
+    createFileStructure(repo.repoRoot, { "data/sub/x.txt": "x", "file": "f" });
+    repo.git("add", "-A");
+    repo.git("commit", "-qm", "side adds");
+    repo.git("rm", "-rq", "data", "file");
+    repo.git("commit", "-qm", "side removes");
+    repo.git("checkout", "-q", "-");
+    repo.git("merge", "-q", "--no-ff", "-m", "merge", "side");
+    repo.git("branch", "-qD", "side");
+    repo.git("worktree", "add", wt, "-b", "feat");
+    for (const rel of ["data", "data/sub", "data/sub/x.txt", "file"]) {
+      expect(trackedInHistory(wt, rel), rel).toMatch(/^[0-9a-f]{40}$/);
+    }
+    if (process.platform === "win32") expect(trackedInHistory(wt, "DATA")).toMatch(/^[0-9a-f]{40}$/);
+    for (const rel of ["nothere", "dat", "data/sub/x", "fil"]) expect(trackedInHistory(wt, rel), rel).toBe("");
+    expect(trackedInHistory(path.join(wt, ".."), "data")).toBeUndefined();
   });
 
   it("falls back to an escaped, idempotent, CRLF-tolerant exclude entry only when ignored in main but untracked in the worktree", () => {

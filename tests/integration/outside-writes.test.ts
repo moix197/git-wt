@@ -543,6 +543,45 @@ describe("symlink rules only link paths git ignores in the worktree", () => {
     git(wt, "reset", "--hard");
     mainIntact(main);
   });
+
+  it("ignored data/ tracked under data/ by another branch is not linked; checking that branch out cannot touch main", () => {
+    const { main, base, create, wtPath } = setup("histdir", linkRules, { ".gitignore": "data/\n" });
+    git(main, "checkout", "-q", "-b", "old");
+    createFileStructure(main, { "data/sentinel.txt": "old sentinel" });
+    git(main, "add", "-f", "data/sentinel.txt");
+    git(main, "commit", "-qm", "old tracks data/sentinel.txt");
+    const oldCommit = git(main, "rev-parse", "--short", "HEAD");
+    git(main, "checkout", "-q", base);
+    createFileStructure(main, { ...mainFiles, "data/sentinel.txt": "main sentinel" });
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(fs.existsSync(path.join(wt, "data"))).toBe(false);
+    expect(r.out).toMatch(/'data' \(symlink\): commit \w+ tracks it/);
+    expect(r.out).toContain(oldCommit);
+    git(wt, "checkout", "-q", "old");
+    expect(read(path.join(main, "data/sentinel.txt"))).toBe("main sentinel");
+    git(wt, "checkout", "-q", "feat");
+    expect(read(path.join(main, "data/sentinel.txt"))).toBe("main sentinel");
+    mainIntact(main);
+  });
+
+  it("ignored data/ that another branch tracks as a file is not linked; checking it out cannot delete main's data", () => {
+    const { main, base, create, wtPath } = setup("histfile", linkRules, { ".gitignore": "data/\n" });
+    git(main, "checkout", "-q", "-b", "old");
+    fs.writeFileSync(path.join(main, "data"), "a file");
+    git(main, "add", "data");
+    git(main, "commit", "-qm", "old tracks data as a file");
+    git(main, "checkout", "-q", base);
+    createFileStructure(main, mainFiles);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(fs.existsSync(path.join(wt, "data"))).toBe(false);
+    git(wt, "checkout", "-q", "old");
+    git(wt, "checkout", "-q", "feat");
+    mainIntact(main);
+  });
 });
 
 describe("remove refuses worktrees with initialised submodules unless --force", () => {
