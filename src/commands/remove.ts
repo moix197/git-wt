@@ -3,13 +3,14 @@ import path from "node:path";
 import { Command } from "commander";
 import {
   listWorktrees,
-  removeWorktree,
+  unregisterWorktree,
   removeWorktreeMeta,
   sanitizeBranchForDir,
   resolveBase,
   isMerged,
   getDirtyEntries,
-  verifyWorktreeRoot,
+  inspectWorktree,
+  foreignMessage,
 } from "../core/worktree.js";
 import { deallocatePort } from "../core/ports.js";
 import { loadConfig, getRepoRoot, getCommonDir, isPathInside, samePath } from "../core/config.js";
@@ -17,6 +18,7 @@ import { detectEnvironment } from "../core/detect.js";
 import { runHooks } from "../core/hooks.js";
 import { safeRemoveDir } from "../platform/fs.js";
 import { exec } from "../platform/shell.js";
+import type { WorktreeInfo } from "../types.js";
 import * as readline from "node:readline";
 
 export interface RemoveOptions {
@@ -51,6 +53,11 @@ export function protectedTargetReason(index: number, wtPath: string, commonDir: 
   return null;
 }
 
+/** Other registered worktrees whose path lies inside `wt` (e.g. a `.worktrees/` layout inside it). */
+export function nestedWorktrees(worktrees: WorktreeInfo[], wt: WorktreeInfo): WorktreeInfo[] {
+  return worktrees.filter((w) => w !== wt && !samePath(w.path, wt.path) && isPathInside(w.path, wt.path));
+}
+
 function fail(lines: string[]): never {
   for (const l of lines) console.error(l);
   process.exit(1);
@@ -66,7 +73,8 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
   }
 
   // Never overridable: the main worktree, or anything holding the git dir.
-  const protectedReason = protectedTargetReason(index, wt.path, getCommonDir());
+  const commonDir = getCommonDir();
+  const protectedReason = protectedTargetReason(index, wt.path, commonDir);
   if (protectedReason) {
     fail([`Error: refusing to remove '${branch}' at ${wt.path}: ${protectedReason}. --force does not override this.`]);
   }
@@ -80,9 +88,26 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
     ]);
   }
 
+  // Never overridable either: a directory at the path that is not this
+  // worktree (another repository, another worktree), or one holding other
+  // registered worktrees.
+  const identity = inspectWorktree(wt.path, commonDir);
+  if (identity.kind === "foreign") {
+    fail([foreignMessage(branch, wt.path, identity.detail)]);
+  }
+  const nested = nestedWorktrees(worktrees, wt);
+  if (nested.length > 0) {
+    fail([
+      `Error: refusing to remove '${branch}' at ${wt.path}: it contains other registered worktrees:`,
+      ...nested.map((n) => `  - ${n.path}${n.branch ? ` (${n.branch})` : ""}`),
+      `Removing it would delete them and their uncommitted work. Remove or move them first.`,
+      `--force does not override this.`,
+    ]);
+  }
+
   const repoRoot = getRepoRoot();
   const config = loadConfig(repoRoot);
-  const exists = fs.existsSync(wt.path);
+  const exists = identity.kind !== "missing";
 
   // Safety checks (bypassed only by --force)
   if (!opts.force) {
@@ -92,25 +117,22 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
       problems.push(`worktree is locked${wt.locked ? ` (${wt.locked})` : ""}; unlock it with 'git worktree unlock'`);
     }
 
-    if (exists) {
-      // Only trust git's view of the worktree if git resolves it to itself.
-      const unverifiable = verifyWorktreeRoot(wt.path);
-      if (unverifiable) {
-        problems.push(unverifiable);
-      } else {
-        let dirty: string[] = [];
-        try {
-          dirty = getDirtyEntries(wt.path);
-        } catch {
-          problems.push("could not verify whether the worktree has uncommitted changes");
-        }
-        if (dirty.length > 0) {
-          const shown = dirty.slice(0, 10).join("\n    ");
-          const more = dirty.length > 10 ? `\n    ... and ${dirty.length - 10} more` : "";
-          problems.push(
-            `worktree has uncommitted changes (${dirty.length} entr${dirty.length === 1 ? "y" : "ies"}, incl. untracked):\n    ${shown}${more}`,
-          );
-        }
+    if (identity.kind === "no-git") {
+      // git cannot describe it (and `git -C` would describe a parent repo instead).
+      problems.push(identity.detail);
+    } else if (identity.kind === "ok") {
+      let dirty: string[] = [];
+      try {
+        dirty = getDirtyEntries(wt.path);
+      } catch {
+        problems.push("could not verify whether the worktree has uncommitted changes");
+      }
+      if (dirty.length > 0) {
+        const shown = dirty.slice(0, 10).join("\n    ");
+        const more = dirty.length > 10 ? `\n    ... and ${dirty.length - 10} more` : "";
+        problems.push(
+          `worktree has uncommitted changes (${dirty.length} entr${dirty.length === 1 ? "y" : "ies"}, incl. untracked):\n    ${shown}${more}`,
+        );
       }
     }
 
@@ -186,14 +208,9 @@ export async function performRemove(branch: string, opts: RemoveOptions): Promis
 
   console.log("Cleaning up git worktree...");
   try {
-    removeWorktree(wt.path);
+    unregisterWorktree(wt.path, identity.adminDir, commonDir);
   } catch {
-    // Directory already gone: just drop the registration
-    try {
-      exec("git", ["worktree", "prune"]);
-    } catch {
-      // verified below
-    }
+    // verified below
   }
 
   // Report success only if both the directory and the registration are gone.

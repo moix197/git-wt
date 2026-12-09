@@ -112,23 +112,117 @@ export function isMerged(branch: string, base: string): boolean {
 }
 
 /**
- * Confirm git sees `worktreePath` itself as a work tree root. `git -C <dir>`
- * walks up to parent directories, so with a missing/broken `.git` file every
- * git answer would describe some OTHER repository. Returns null when OK,
- * otherwise a message explaining why git's answers cannot be trusted.
+ * The `<common>/worktrees/<id>` admin dir registered for `worktreePath`: the
+ * one whose `gitdir` file points at `<worktreePath>/.git`. Found by reading
+ * the `gitdir` files, so it works when the worktree directory or its `.git`
+ * file is gone. Only direct children of `<common>/worktrees` are considered.
  */
-export function verifyWorktreeRoot(worktreePath: string): string | null {
-  let top: string;
+export function findAdminDir(commonDir: string, worktreePath: string): string | undefined {
+  const root = path.join(commonDir, "worktrees");
+  let ids: fs.Dirent[];
   try {
-    top = exec("git", ["-C", worktreePath, "rev-parse", "--show-toplevel"]);
+    ids = fs.readdirSync(root, { withFileTypes: true });
   } catch {
-    top = "";
+    return undefined;
   }
-  if (top && samePath(top, worktreePath)) return null;
+  for (const id of ids) {
+    if (!id.isDirectory()) continue;
+    const admin = path.join(root, id.name);
+    let gitdir: string;
+    try {
+      gitdir = fs.readFileSync(path.join(admin, "gitdir"), "utf-8").trim();
+    } catch {
+      continue;
+    }
+    // Relative with `worktree.useRelativePaths`: relative to the admin dir.
+    const dotGit = gitdir ? path.resolve(admin, gitdir) : "";
+    if (dotGit && path.basename(dotGit) === ".git" && samePath(path.dirname(dotGit), worktreePath)) {
+      return admin;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * What is at a registered worktree's path, as far as removing it goes:
+ *  - `missing`: nothing; only the registration is left
+ *  - `ok`: this repository's worktree, registered for this entry
+ *  - `no-git`: a directory without a usable `.git` of its own (e.g. a
+ *    half-finished removal); its contents cannot be checked
+ *  - `foreign`: it has a `.git` that belongs to another repository or another
+ *    worktree; it must never be touched, not even with --force
+ *
+ * `git -C <dir>` walks up to parent directories, so git's answers are only
+ * trusted when git resolves the path to itself, with this repository's common
+ * dir and this entry's admin dir.
+ */
+export type WorktreeIdentity =
+  | { kind: "missing"; adminDir?: string }
+  | { kind: "ok"; adminDir: string }
+  | { kind: "no-git"; adminDir?: string; detail: string }
+  | { kind: "foreign"; adminDir?: string; detail: string };
+
+export function inspectWorktree(worktreePath: string, commonDir: string = getCommonDir()): WorktreeIdentity {
+  const adminDir = findAdminDir(commonDir, worktreePath);
+  if (!fs.existsSync(worktreePath)) return { kind: "missing", adminDir };
+
+  const dotGit = path.join(worktreePath, ".git");
+  let dotGitStat: fs.Stats;
+  try {
+    dotGitStat = fs.lstatSync(dotGit);
+  } catch {
+    return {
+      kind: "no-git",
+      adminDir,
+      detail: `${worktreePath} has no .git file (missing or broken), so its changes cannot be checked`,
+    };
+  }
+
+  let common = "";
+  let gitDir = "";
+  let top = "";
+  try {
+    [common, gitDir, top] = exec("git", [
+      "-C", worktreePath, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir", "--show-toplevel",
+    ]).split(/\r?\n/);
+  } catch {
+    // git cannot read it: decided below from the .git file itself
+  }
+
+  if (common && gitDir && top) {
+    if (samePath(top, worktreePath) && samePath(common, commonDir) && adminDir && samePath(gitDir, adminDir)) {
+      return { kind: "ok", adminDir };
+    }
+    const owner = !samePath(common, commonDir)
+      ? `it belongs to another repository (${common})`
+      : !samePath(top, worktreePath)
+        ? `git resolves it to ${top}`
+        : `it is a different worktree of this repository (${gitDir})`;
+    return { kind: "foreign", adminDir, detail: owner };
+  }
+
+  // A `.git` file that still points at this entry's admin dir, but git cannot
+  // use it: ours, just broken.
+  if (dotGitStat.isFile() && adminDir) {
+    const m = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, "utf-8"));
+    if (m && samePath(path.resolve(worktreePath, m[1]), adminDir)) {
+      return {
+        kind: "no-git",
+        adminDir,
+        detail: `git cannot read ${worktreePath} (its .git file is broken), so its changes cannot be checked`,
+      };
+    }
+  }
+  return { kind: "foreign", adminDir, detail: `its .git does not point at this worktree's registration` };
+}
+
+/** The message for a `foreign` identity (remove and merge refuse it, --force included). */
+export function foreignMessage(branch: string, worktreePath: string, detail: string): string {
   return (
-    `git does not recognize ${worktreePath} as a worktree root ` +
-    (top ? `(it resolves to ${top}) ` : "") +
-    `- its .git file is missing or broken, so its changes cannot be checked`
+    `Error: ${worktreePath} is not this worktree of '${branch}' (${detail}).\n` +
+    `It was left alone. --force does not override this.\n` +
+    `The registration of '${branch}' is stale. To drop it, move that directory elsewhere, then run\n` +
+    `  git worktree prune`
   );
 }
 
@@ -137,7 +231,7 @@ export function verifyWorktreeRoot(worktreePath: string): string | null {
  * `XY path` (`XY orig -> path` for renames). Content that lies under a
  * symlink/junction at any depth (shared dirs) is skipped: it belongs to the
  * link target, which removal never touches. Callers must have checked
- * verifyWorktreeRoot() first.
+ * inspectWorktree() first.
  */
 export function getDirtyEntries(worktreePath: string): string[] {
   // -z: no quoting/escaping of paths; renames come as "XY new\0orig\0".
@@ -164,8 +258,30 @@ function execRaw(args: string[]): string {
   return exec("git", args, { raw: true });
 }
 
-export function removeWorktree(worktreePath: string): void {
-  exec("git", ["worktree", "remove", worktreePath, "--force"]);
+/**
+ * Drop this worktree's registration and nothing else (unlike
+ * `git worktree prune`, which drops every stale entry). Call only once the
+ * directory is gone: `git worktree remove --force` is used while git still
+ * recognises the entry; otherwise the entry's own admin dir is deleted, after
+ * checking it is a direct child of `<common>/worktrees`.
+ */
+export function unregisterWorktree(worktreePath: string, adminDir: string | undefined, commonDir: string): void {
+  if (fs.existsSync(worktreePath)) {
+    throw new Error(`${worktreePath} still exists; not unregistering it`);
+  }
+  try {
+    exec("git", ["worktree", "remove", "--force", worktreePath]);
+    return;
+  } catch {
+    // git no longer recognises it: fall through
+  }
+  const admin = adminDir ?? findAdminDir(commonDir, worktreePath);
+  if (!admin || !fs.existsSync(admin)) return;
+  const worktreesDir = path.join(commonDir, "worktrees");
+  if (!samePath(path.dirname(admin), worktreesDir) || fs.lstatSync(admin).isSymbolicLink()) {
+    throw new Error(`${admin} is not a worktree admin dir inside ${worktreesDir}; not deleting it`);
+  }
+  fs.rmSync(admin, { recursive: true, force: true });
 }
 
 // --- Metadata store (lives in main worktree's .git/) ---

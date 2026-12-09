@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { exec } from "../platform/shell.js";
-import { getDirtyEntries, getWorktreeMeta, listWorktrees, verifyWorktreeRoot } from "../core/worktree.js";
+import { foreignMessage, getDirtyEntries, getWorktreeMeta, inspectWorktree, listWorktrees } from "../core/worktree.js";
 import { isPathInside } from "../core/config.js";
 
 export const mergeCommand = new Command("merge")
@@ -46,9 +46,18 @@ export const mergeCommand = new Command("merge")
 
     // Check for uncommitted changes in the feature worktree. Content under
     // shared links (junctions/symlinks) belongs to their targets, not this branch.
-    const unverifiable = verifyWorktreeRoot(featureWt.path);
-    if (unverifiable) {
-      console.error(`Error: ${unverifiable}.`);
+    // Only run git inside it if it really is this repository's worktree for the branch.
+    const identity = inspectWorktree(featureWt.path);
+    if (identity.kind === "foreign") {
+      console.error(foreignMessage(branch, featureWt.path, identity.detail));
+      process.exit(1);
+    }
+    if (identity.kind !== "ok") {
+      console.error(
+        identity.kind === "missing"
+          ? `Error: the worktree directory ${featureWt.path} does not exist.`
+          : `Error: ${identity.detail}.`,
+      );
       process.exit(1);
     }
     try {

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createMockGitRepo, type MockGitRepo } from "../helpers/mock-git.js";
 import { createTempDir, createFileStructure, type TempDirContext } from "../helpers/mock-fs.js";
-import { getDirtyEntries, verifyWorktreeRoot } from "../../src/core/worktree.js";
+import { findAdminDir, getDirtyEntries, inspectWorktree, unregisterWorktree } from "../../src/core/worktree.js";
 
 const linkType = process.platform === "win32" ? "junction" : "dir";
 
@@ -51,16 +51,62 @@ describe("getDirtyEntries (real git)", () => {
   });
 });
 
-describe("verifyWorktreeRoot (real git)", () => {
+describe("inspectWorktree / unregisterWorktree (real git)", () => {
   let repo: MockGitRepo;
+  let common: string;
+  const wt = (n: string) => path.join(repo.root, "..", `${path.basename(repo.root)}--${n}`);
   beforeEach(() => {
-    repo = createMockGitRepo("verify-");
+    repo = createMockGitRepo("inspect-");
+    common = path.join(repo.repoRoot, ".git");
   });
-  afterEach(() => repo.cleanup());
+  afterEach(() => {
+    for (const n of ["a", "b"]) fs.rmSync(wt(n), { recursive: true, force: true });
+    repo.cleanup();
+  });
 
-  it("accepts the repo root and rejects a subdirectory that git resolves to a parent", () => {
-    expect(verifyWorktreeRoot(repo.repoRoot)).toBeNull();
+  it("ok for a registered worktree; no-git for a subdirectory git would resolve to a parent", () => {
+    repo.git("worktree", "add", "-q", wt("a"), "-b", "a");
+    const id = inspectWorktree(wt("a"), common);
+    expect(id.kind).toBe("ok");
+    expect(id.adminDir && path.dirname(id.adminDir)).toBe(path.join(common, "worktrees"));
     fs.mkdirSync(path.join(repo.repoRoot, "sub"));
-    expect(verifyWorktreeRoot(path.join(repo.repoRoot, "sub"))).toMatch(/\.git/);
+    expect(inspectWorktree(path.join(repo.repoRoot, "sub"), common).kind).toBe("no-git");
+    expect(inspectWorktree(path.join(repo.repoRoot, "nope"), common).kind).toBe("missing");
+  });
+
+  it("a .git file pointing at this entry's admin dir that git cannot use is 'no-git'; any other .git is 'foreign'", () => {
+    repo.git("worktree", "add", "-q", wt("a"), "-b", "a");
+    const admin = findAdminDir(common, wt("a"))!;
+    fs.rmSync(path.join(admin, "HEAD")); // git can no longer use it
+    expect(inspectWorktree(wt("a"), common).kind).toBe("no-git");
+    fs.rmSync(path.join(wt("a"), ".git")); // hidden on Windows: cannot be overwritten in place
+    fs.writeFileSync(path.join(wt("a"), ".git"), `gitdir: ${path.join(repo.root, "elsewhere")}\n`);
+    expect(inspectWorktree(wt("a"), common).kind).toBe("foreign");
+  });
+
+  it("unregister falls back to deleting only this entry's admin dir; other stale entries stay", () => {
+    repo.git("worktree", "add", "-q", wt("a"), "-b", "a");
+    repo.git("worktree", "add", "-q", wt("b"), "-b", "b");
+    const adminA = findAdminDir(common, wt("a"))!;
+    const adminB = findAdminDir(common, wt("b"))!;
+    fs.rmSync(wt("a"), { recursive: true, force: true });
+    fs.rmSync(wt("b"), { recursive: true, force: true });
+    // git no longer recognises entry a ("is not a working tree"): forces the admin-dir fallback
+    fs.writeFileSync(path.join(adminA, "gitdir"), "garbage");
+    expect(() => repo.git("worktree", "remove", "--force", wt("a"))).toThrow(/not a working tree/);
+    expect(() => unregisterWorktree(wt("a"), adminA, common)).not.toThrow();
+    expect(fs.existsSync(adminA)).toBe(false);
+    expect(fs.existsSync(adminB)).toBe(true);
+    expect(repo.git("worktree", "list", "--porcelain")).toContain("--b");
+  });
+
+  it("unregister refuses an admin dir outside <common>/worktrees and a worktree dir that still exists", () => {
+    const outside = path.join(repo.root, "not-admin");
+    fs.mkdirSync(outside);
+    expect(() => unregisterWorktree(wt("gone"), outside, common)).toThrow(/not deleting/);
+    expect(fs.existsSync(outside)).toBe(true);
+    repo.git("worktree", "add", "-q", wt("a"), "-b", "a");
+    expect(() => unregisterWorktree(wt("a"), undefined, common)).toThrow(/still exists/);
+    expect(fs.existsSync(path.join(wt("a"), ".git"))).toBe(true);
   });
 });
