@@ -84,7 +84,7 @@ git-wt merge my-feature --remove
 Safely remove a worktree. It **refuses** (exit code 1, nothing deleted) when:
 
 - the worktree has uncommitted changes, including untracked files (anything inside a symlinked/junctioned directory does not count: it belongs to the link target, which is never touched),
-- the worktree directory has no usable `.git` file of its own (for example after a removal that failed part-way), so its changes cannot be checked,
+- the worktree's `.git` file points at its registration but git cannot read it, so its changes cannot be checked,
 - the worktree is locked (`git worktree lock`), or
 - the branch has commits that are not merged into its base branch.
 
@@ -92,17 +92,23 @@ Safely remove a worktree. It **refuses** (exit code 1, nothing deleted) when:
 
 - removing the main worktree (the repository's own checkout, also inside a submodule or with a separate git dir), or any directory that contains the repository's git directory;
 - **a directory at the worktree's path that is not this worktree**: it has a `.git` that belongs to another repository (say, a clone made at a stale worktree path) or to a different worktree. The path only counts as the worktree when git reports this repository's common dir for it and its git dir is the `.git/worktrees/<id>` entry registered for that path. The registration is stale; to drop it, move the directory elsewhere and run `git worktree prune` (prune keeps the entry while a `.git` exists at the path);
-- a worktree that contains other registered worktrees (for example a `.worktrees/` layout inside it): they are named in the message; remove or move them first.
+- a worktree that contains other registered worktrees (for example a `.worktrees/` layout inside it), or whose directory is the same one another registered worktree resolves to: they are named in the message; remove or move them first;
+- **a worktree path reached through a link**: if any parent directory of the registered path is a junction/symlink, the path may lead into another worktree's directory or out of the repository, so nothing is touched. Check where it leads, delete it by hand if it really is this worktree, then `git worktree prune`;
+- **a directory with no `.git` at all**, unless it is this worktree's own interrupted removal (see below). Such a directory is not recognisably this worktree (it may be something created at a stale path). Delete it by hand if it is a leftover, or move it elsewhere, then run `git worktree prune`.
 
-If the directory is already gone, only its registration is dropped. A directory without a `.git` needs `--force`, which then deletes it.
+If the directory is already gone, only its registration is dropped. If the registered path is itself a junction/symlink (pointing somewhere else), only that link is unlinked and this registration dropped; whatever it points at is never deleted, and `preRemove` hooks are not run there.
+
+Each registration is identified by its path as written, without following links (8.3 short names, case and separators do not matter): an entry whose path reaches another worktree's directory through a junction can never be mistaken for that worktree, and dropping a registration only ever deletes that entry's own `.git/worktrees/<id>` directory.
 
 **What gets deleted:** everything in the worktree directory, **including gitignored files** such as build output, caches or a copied `.env`. Ignored files are not counted as "uncommitted changes", so `remove --yes` deletes them without asking; keep anything you need outside the worktree or in a linked directory. Linked directories (junctions/symlinks created by `symlink` rules, or your own) are only **unlinked**: their targets and contents are never deleted.
 
 The base is the `--from` ref recorded at create time (`git config branch.<name>.gitwt-base`). For worktrees created before that existed it falls back to the stored metadata, then the config `baseBranch`, then `origin/HEAD`, then `main`/`master`. A branch with no new commits counts as merged. `--force` bypasses the overridable checks.
 
-Removal order: every `node_modules` (root and nested) is deleted directly, remaining junctions/symlinks are unlinked (never followed; a link target is never deleted or emptied), then the directory and the git worktree registration are removed. Only this worktree's registration is dropped (`git worktree remove`, or else its own `.git/worktrees/<id>` entry); other stale registrations are left for you (`git worktree prune` would drop them all). Runs any configured `preRemove` hooks first. Success is reported only after checking that both the directory and the registration are gone.
+Removal order: every `node_modules` (root and nested) is deleted directly, remaining junctions/symlinks are unlinked (never followed; a link target is never deleted or emptied), then the directory and the git worktree registration are removed. Only this worktree's registration is dropped (its own `.git/worktrees/<id>` entry, found by path as described above; `git worktree remove` is not used because it matches entries by resolved path); other stale registrations are left for you (`git worktree prune` would drop them all). Runs any configured `preRemove` hooks first (in a verified worktree only; not again when resuming an interrupted removal). Success is reported only after checking that both the directory and the registration are gone.
 
-If deletion fails part-way (on Windows typically `EBUSY`/`EPERM` because an editor, terminal or dev server holds a file or directory), `remove` exits 1 with the error and no stack trace. Part of the worktree may already be gone; link targets are untouched. Close the program holding it and re-run `git-wt remove <branch> --force`: re-running is safe, since the safety checks passed before anything was deleted.
+If deletion fails part-way (on Windows typically `EBUSY`/`EPERM` because an editor, terminal or dev server holds a file or directory), `remove` exits 1 with the error and no stack trace. Part of the worktree may already be gone; link targets are untouched. Close the program holding it and re-run the command it prints, `git-wt remove <branch> --force` (plus `--delete-branch` if the first run had it): re-running is safe, since the safety checks passed before anything was deleted.
+
+How a re-run knows: once every check has passed, just before deleting anything, `remove` writes a marker file `gitwt-removing` into the worktree's own `.git/worktrees/<id>` directory; it disappears with the registration on success. While the marker exists, `remove <branch> --force` finishes the job even though the directory no longer looks like a worktree (no `.git`, files missing); without `--force` it refuses and prints that command. The identity checks above (foreign `.git`, links, nested worktrees) still apply on a re-run. Without a marker, a directory with no `.git` is never deleted, `--force` included.
 
 ```bash
 # Interactive confirmation (only when stdin is a TTY)
@@ -120,7 +126,7 @@ git-wt remove my-feature --delete-branch
 
 If stdin is not a TTY (CI, scripts, Claude Code sessions) the prompt is skipped automatically, as with `--yes`. Running `remove` from inside the worktree being removed is refused with an error (the directory is in use, notably on Windows); run it from the main checkout or any other directory.
 
-`merge` checks the feature worktree the same way as `remove`: if the directory at its path is not this repository's worktree for that branch, it runs no git command there and exits 1.
+`merge` checks the feature worktree the same way as `remove`: if the directory at its path is not this repository's worktree for that branch, it runs no git command there and exits 1. The target worktree (where `--pull` and the fast-forward run) must be the main checkout or pass the same check, and immediately before every git command that changes a checkout, `merge` verifies that git resolves that directory to itself, in this repository, with the expected branch checked out. Otherwise (for example a target worktree whose `.git` is missing, where `git -C` would silently act on the parent repository) it refuses and changes nothing more.
 
 `git-wt merge --remove` removes the worktree (and branch) after a successful merge; the clean/merged checks still apply. `merge` itself never prompts. If you run it from inside the feature worktree, the merge still happens and exits 0, but removal is skipped with a message telling you to run `git-wt remove <branch> --delete-branch` from the main checkout.
 
@@ -171,7 +177,9 @@ Create a `.git-wt.json` in your repo root to customize behavior. If no config ex
   // ignored are never excluded; their links show in `git status` but do not
   // block `remove`.
   // Patterns must name something inside the checkout: ".", "x/..", "..",
-  // and absolute paths are skipped with a warning. A rule whose destination
+  // and absolute paths are skipped with a warning. Nothing named ".git" (in
+  // any case, at any depth) is ever copied, linked or replaced: such patterns
+  // are skipped, and wildcard matches such as ".*" skip ".git". A rule whose destination
   // lies under a directory an earlier rule already linked (e.g. "apps" then
   // "apps/*/data" or "apps/*/.env") is skipped with a warning: that content
   // is already shared through the parent link, and writing it would modify
@@ -237,7 +245,7 @@ Worktree 1:       PORT=3100   WS_PORT=4101
 Worktree 2:       PORT=3200   WS_PORT=4201
 ```
 
-Port state is stored in `.git/git-wt-ports.json` (shared across worktrees, never committed). Use `--port` to override the auto-assigned value. It and `.git/git-wt-meta.json` are updated under a lock file (`<name>.lock`) and written atomically, so parallel `create`/`remove` runs do not lose entries. A lock older than 60 seconds is treated as left over from a killed process and taken over.
+Port state is stored in `.git/git-wt-ports.json` (shared across worktrees, never committed). Use `--port` to override the auto-assigned value. It and `.git/git-wt-meta.json` are updated under a lock file (`<name>.lock`) and written atomically, so parallel `create`/`remove` runs do not lose entries. A lock older than 60 seconds is treated as left over from a killed process and taken over: it is first renamed to a unique name, so when several waiters see the same stale lock only one takes it over, and a process only ever deletes its own lock.
 
 Port and `env.unique` rewriting only touch the worktree's own `.env` and `apps/*/.env*` files. A file reached through a link (the file itself, `apps`, or `apps/<name>` linked by a `symlink` rule) belongs to the link target, usually the main checkout, and is skipped with a notice.
 
