@@ -1,9 +1,9 @@
 import fs from "node:fs";
-import { execFileSync } from "node:child_process";
 import path from "node:path";
-import { exec } from "../platform/shell.js";
+import { exec, sleep } from "../platform/shell.js";
 import { getCommonDir, samePath } from "./config.js";
 import { META_FILENAME } from "../constants.js";
+import { readJson, updateJson } from "./store.js";
 import type { WorktreeInfo, WorktreeMeta, WorktreeMetaStore } from "../types.js";
 
 export function createWorktree(
@@ -46,9 +46,22 @@ export function listWorktrees(): WorktreeInfo[] {
 
 const BASE_CONFIG_KEY = "gitwt-base";
 
-/** Record the base ref a branch was created from (read back by `remove`). */
+/**
+ * Record the base ref a branch was created from (read back by `remove`).
+ * Parallel git-wt runs write `.git/config` at the same time; git fails fast on
+ * its lock (and on Windows readers can fail during the rename), so retry: the
+ * write is idempotent.
+ */
 export function recordBase(branch: string, base: string, cwd?: string): void {
-  exec("git", ["config", `branch.${branch}.${BASE_CONFIG_KEY}`, base], { cwd });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      exec("git", ["config", `branch.${branch}.${BASE_CONFIG_KEY}`, base], { cwd });
+      return;
+    } catch (err) {
+      if (attempt >= 40) throw err;
+      sleep(25 + Math.floor(Math.random() * 50));
+    }
+  }
 }
 
 function refExists(ref: string, cwd?: string): boolean {
@@ -161,8 +174,8 @@ export function getDirtyEntries(worktreePath: string): string[] {
 }
 
 function execRaw(args: string[]): string {
-  // exec() trims, which would eat the leading space of the first porcelain line.
-  return execFileSync("git", args, { encoding: "utf-8", stdio: "pipe" });
+  // Untrimmed: trimming would eat the leading space of the first porcelain line.
+  return exec("git", args, { raw: true });
 }
 
 export function removeWorktree(worktreePath: string): void {
@@ -176,23 +189,25 @@ function getMetaPath(): string {
   return path.join(gitDir, META_FILENAME);
 }
 
+const emptyMeta = (): WorktreeMetaStore => ({ worktrees: {} });
+
 export function loadMeta(): WorktreeMetaStore {
-  const metaPath = getMetaPath();
-  if (!fs.existsSync(metaPath)) {
-    return { worktrees: {} };
-  }
-  return JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+  const store = readJson(getMetaPath(), emptyMeta);
+  return store && typeof store.worktrees === "object" && store.worktrees ? store : emptyMeta();
 }
 
-export function saveMeta(store: WorktreeMetaStore): void {
-  const metaPath = getMetaPath();
-  fs.writeFileSync(metaPath, JSON.stringify(store, null, 2), "utf-8");
+/** Locked read-modify-write of the meta store (safe against parallel git-wt runs). */
+function updateMeta(mutate: (store: WorktreeMetaStore) => void): void {
+  updateJson(getMetaPath(), emptyMeta, (store) => {
+    if (!store.worktrees || typeof store.worktrees !== "object") store.worktrees = {};
+    mutate(store);
+  });
 }
 
 export function saveWorktreeMeta(meta: WorktreeMeta): void {
-  const store = loadMeta();
-  store.worktrees[meta.branch] = meta;
-  saveMeta(store);
+  updateMeta((store) => {
+    store.worktrees[meta.branch] = meta;
+  });
 }
 
 export function getWorktreeMeta(branch: string): WorktreeMeta | undefined {
@@ -201,9 +216,9 @@ export function getWorktreeMeta(branch: string): WorktreeMeta | undefined {
 }
 
 export function removeWorktreeMeta(branch: string): void {
-  const store = loadMeta();
-  delete store.worktrees[branch];
-  saveMeta(store);
+  updateMeta((store) => {
+    delete store.worktrees[branch];
+  });
 }
 
 export function sanitizeBranchForDir(branch: string): string {

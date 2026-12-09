@@ -3,61 +3,63 @@ import path from "node:path";
 import { getCommonDir } from "./config.js";
 import { PORTS_FILENAME } from "../constants.js";
 import type { PortStore, PortsConfig } from "../types.js";
+import { readJson, updateJson } from "./store.js";
 
 function getPortsPath(): string {
   const gitDir = getCommonDir();
   return path.join(gitDir, PORTS_FILENAME);
 }
 
-export function loadPortStore(): PortStore {
-  const portsPath = getPortsPath();
-  if (!fs.existsSync(portsPath)) {
-    return { allocations: {}, nextOffset: 1 };
-  }
-  return JSON.parse(fs.readFileSync(portsPath, "utf-8"));
+const emptyPorts = (): PortStore => ({ allocations: {}, nextOffset: 1 });
+
+function normalise(store: PortStore): PortStore {
+  if (!store || typeof store !== "object") return emptyPorts();
+  if (!store.allocations || typeof store.allocations !== "object") store.allocations = {};
+  if (typeof store.nextOffset !== "number") store.nextOffset = 1;
+  return store;
 }
 
-export function savePortStore(store: PortStore): void {
-  const portsPath = getPortsPath();
-  fs.writeFileSync(portsPath, JSON.stringify(store, null, 2), "utf-8");
+export function loadPortStore(): PortStore {
+  return normalise(readJson(getPortsPath(), emptyPorts));
 }
 
 /**
  * Allocate a port offset for a branch.
  * If manualPort is provided, calculate the offset from it.
  * Otherwise, auto-assign the next available offset.
+ * Locked read-modify-write: parallel creates get distinct offsets.
  */
 export function allocatePort(
   branch: string,
   config: PortsConfig,
   manualPort?: number,
 ): number {
-  const store = loadPortStore();
+  return updateJson(getPortsPath(), emptyPorts, (raw) => {
+    const store = normalise(raw);
 
-  // Already allocated?
-  if (store.allocations[branch]) {
-    return store.allocations[branch].offset;
-  }
+    // Already allocated?
+    if (store.allocations[branch]) {
+      return store.allocations[branch].offset;
+    }
 
-  let offset: number;
-  if (manualPort !== undefined) {
-    offset = Math.floor((manualPort - config.basePort) / config.increment);
-    if (offset < 1) offset = store.nextOffset;
-  } else {
-    offset = store.nextOffset;
-  }
+    let offset: number;
+    if (manualPort !== undefined) {
+      offset = Math.floor((manualPort - config.basePort) / config.increment);
+      if (offset < 1) offset = store.nextOffset;
+    } else {
+      offset = store.nextOffset;
+    }
 
-  store.allocations[branch] = { branch, offset };
-  store.nextOffset = Math.max(store.nextOffset, offset) + 1;
-  savePortStore(store);
-
-  return offset;
+    store.allocations[branch] = { branch, offset };
+    store.nextOffset = Math.max(store.nextOffset, offset) + 1;
+    return offset;
+  });
 }
 
 export function deallocatePort(branch: string): void {
-  const store = loadPortStore();
-  delete store.allocations[branch];
-  savePortStore(store);
+  updateJson(getPortsPath(), emptyPorts, (raw) => {
+    delete normalise(raw).allocations[branch];
+  });
 }
 
 /**

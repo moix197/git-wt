@@ -66,14 +66,25 @@ export const createCommand = new Command("create")
 
     // Create worktree
     console.log(`Creating worktree at ${worktreePath}...`);
+    let created = false;
     try {
       createWorktree(worktreePath, branch, startRef);
-      // Remember the base so `remove` can verify the branch was merged into it.
-      recordBase(branch, opts.from);
+      created = true;
     } catch {
       // Branch might already exist — try adding without -b
       console.log(`Branch '${branch}' may already exist, trying to attach...`);
       addExistingBranch(worktreePath, branch);
+    }
+    if (created) {
+      // Remember the base so `remove` can verify the branch was merged into it.
+      try {
+        recordBase(branch, opts.from);
+      } catch {
+        console.warn(
+          `Warning: could not record the base branch in git config (branch.${branch}.gitwt-base); ` +
+            `'remove' will fall back to the stored metadata or the default branch.`,
+        );
+      }
     }
 
     // Apply file strategies
