@@ -140,14 +140,51 @@ function pathspecEnv(): NodeJS.ProcessEnv {
  */
 export function trackedInWorktree(worktreePath: string, rel: string): boolean | undefined {
   if (!isOwnTop(worktreePath)) return undefined;
-  const magic = process.platform === "win32" || process.platform === "darwin" ? "literal,icase" : "literal";
   try {
-    const out = exec("git", ["-C", worktreePath, "ls-files", "-z", "--", `:(${magic})${rel}`], { env: pathspecEnv() });
+    const out = exec("git", ["-C", worktreePath, "ls-files", "-z", "--", literalPathspec(rel)], { env: pathspecEnv() });
     return out.length > 0;
   } catch {
     return undefined;
   }
 }
+
+/** `rel` as a pathspec matching exactly that path and everything under it (case-insensitively where the filesystem is). */
+function literalPathspec(rel: string): string {
+  const magic = process.platform === "win32" || process.platform === "darwin" ? "literal,icase" : "literal";
+  return `:(${magic})${rel}`;
+}
+
+/** `git check-ignore` for `rel` in `dir`: true/false, undefined if git cannot tell. */
+function checkIgnored(dir: string, rel: string): boolean | undefined {
+  if (!isOwnTop(dir)) return undefined;
+  try {
+    exec("git", ["-C", dir, "check-ignore", "-q", "--", rel], { env: pathspecEnv() });
+    return true;
+  } catch (err) {
+    return (err as { status?: number }).status === 1 ? false : undefined;
+  }
+}
+
+/**
+ * Why a `symlink` rule must not link `rel` (forward slashes) into the
+ * worktree, or null if it may. A link is only safe while git in the worktree
+ * never writes or deletes through it: the path must be ignored (else `add -A`
+ * stages main's files and `reset --hard` or `stash` deletes them through the
+ * link).
+ * The ignore test here is a pre-check, made before anything is created:
+ * ignored in the worktree (asked as `rel/` for a directory, since a `dir/`
+ * pattern does not match a path that does not exist yet) or in the main
+ * checkout (the exclude fallback may then cover it). The caller still checks
+ * the created link with `checkIgnored` and removes it if that fails.
+ */
+function linkRefusal(repoRoot: string, worktreePath: string, rel: string, isDir: boolean): string | null {
+  const possiblyIgnored =
+    checkIgnored(worktreePath, isDir ? `${rel}/` : rel) === true || checkIgnored(repoRoot, rel) === true;
+  return possiblyIgnored ? null : NOT_IGNORED;
+}
+
+const NOT_IGNORED =
+  "it is not gitignored, so it was not linked (git commands in the worktree would act on the main checkout's files through the link). Add it to .gitignore to share it.";
 
 /**
  * Apply file rules: copy or symlink files from main worktree to new worktree.
@@ -155,6 +192,9 @@ export function trackedInWorktree(worktreePath: string, rel: string): boolean | 
  * Only paths that are NOT tracked in the worktree are ever copied or linked
  * (checked per match with `git ls-files`): a tracked path keeps the copy that
  * `git worktree add` checked out, and the rule is skipped with a warning.
+ * A `symlink` rule additionally needs the path to be gitignored in the
+ * worktree (see linkRefusal); otherwise it is skipped with a warning and
+ * nothing is created.
  *
  * Nothing is ever written, deleted, copied or linked at a destination that is
  * reached through a link: once an earlier rule linked `apps`, `apps/web/data`
@@ -214,9 +254,22 @@ export function applyFileRules(
         if (rule.strategy === "copy") {
           copyIntoWorktree(source, dest, worktreePath, shown);
         } else if (rule.strategy === "symlink") {
+          const isDir = fs.statSync(source).isDirectory();
+          const refusal = linkRefusal(repoRoot, worktreePath, shown, isDir);
+          if (refusal) {
+            console.warn(`Skipping '${shown}' (symlink): ${refusal}`);
+            continue;
+          }
           safeSymlink(source, dest, worktreePath);
-          if (fs.statSync(source).isDirectory()) {
-            ensureLinkIgnored(repoRoot, worktreePath, relPath);
+          ensureLinkIgnored(repoRoot, worktreePath, relPath);
+          // The created entry itself must be ignored in the worktree (a junction
+          // counts as a directory for `dir/` patterns on Windows; a Unix symlink
+          // may not). If not, take it away again: only the entry we just created
+          // is unlinked, never anything through it.
+          if (checkIgnored(worktreePath, shown) !== true) {
+            const st = fs.lstatSync(dest);
+            if (st.isSymbolicLink() || st.isFile()) fs.unlinkSync(dest);
+            console.warn(`Skipping '${shown}' (symlink): ${NOT_IGNORED}`);
           }
         }
       } catch (err) {
@@ -258,17 +311,18 @@ export function escapeIgnorePattern(rel: string): string {
 }
 
 /**
- * Keep a directory link created in the worktree from showing up as untracked
- * in the one case where that can happen even though the user already ignores
- * the path: a trailing-slash rule (`data/`) only matches directories, and git
- * may treat a symlink as a non-directory.
+ * Keep a link created in the worktree from showing up as untracked in the
+ * cases where that can happen even though the user already ignores the path:
+ * the ignore rule is only in the main checkout's (uncommitted) .gitignore, not
+ * on the worktree's branch; or a trailing-slash rule (`data/`) only matches
+ * directories, and git may treat a symlink as a non-directory.
  *
  * `info/exclude` lives in the COMMON dir, so an entry hides the path in the
  * main checkout and in every worktree. It is therefore written only when the
  * path is already ignored in the MAIN checkout (so it can hide nothing new)
  * and yet shows as untracked in this worktree. A path that is not ignored in
- * main is never excluded: its link stays visible in `git status`, and the
- * `remove` dirty check skips content under links instead.
+ * main is never excluded (writing one hid real work in other worktrees);
+ * applyFileRules then finds the link not ignored and removes it again.
  * Idempotent and CRLF-tolerant. Returns true if the exclude file was modified.
  */
 export function ensureLinkIgnored(mainRoot: string, worktreePath: string, relPath: string): boolean {

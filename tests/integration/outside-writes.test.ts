@@ -480,6 +480,71 @@ describe("file rules never replace a path that is tracked in the worktree", () =
   });
 });
 
+describe("symlink rules only link paths git ignores in the worktree", () => {
+  const linkRules = { files: [...DEFAULT_CONFIG.files, { pattern: "data", strategy: "symlink" }, { pattern: ".suite/verified", strategy: "symlink" }] };
+  const mainFiles = { "data/d.txt": "d", ".suite/verified/v.txt": "v", ".claude/settings.local.json": "local", ".vscode/s.json": "{}" };
+  const mainIntact = (main: string) => {
+    for (const [f, c] of Object.entries(mainFiles)) expect(read(path.join(main, f)), f).toBe(c);
+  };
+
+  it("untracked, non-ignored data/.suite/verified/.claude/.vscode are not linked; add -A + reset --hard / stash leave main alone", () => {
+    const { main, create, wtPath } = setup("noign", linkRules);
+    createFileStructure(main, mainFiles);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    for (const p of ["data", ".suite/verified", ".claude", ".vscode"]) {
+      expect(fs.existsSync(path.join(wt, p)), p).toBe(false);
+      expect(r.out).toContain(`'${p}' (symlink): it is not gitignored, so it was not linked`);
+    }
+    expect(r.out).toMatch(/add it to \.gitignore to share it/i);
+    expect(git(wt, "status", "--porcelain")).toBe("");
+
+    fs.writeFileSync(path.join(wt, "new.txt"), "n");
+    git(wt, "add", "-A");
+    git(wt, "reset", "--hard");
+    mainIntact(main);
+    fs.writeFileSync(path.join(wt, "new2.txt"), "n");
+    git(wt, "add", "-A");
+    git(wt, "stash");
+    mainIntact(main);
+    git(wt, "stash", "pop");
+    mainIntact(main);
+  });
+
+  it("ignored data/ and .suite/verified/ (trailing slash) are still linked, status clean, and survive add -A + reset --hard", () => {
+    const { main, create, wtPath } = setup("ign", linkRules, { ".gitignore": "data/\n.suite/verified/\n" });
+    createFileStructure(main, mainFiles);
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(isLink(path.join(wt, "data"))).toBe(true);
+    expect(isLink(path.join(wt, ".suite/verified"))).toBe(true);
+    expect(read(path.join(wt, "data/d.txt"))).toBe("d");
+    expect(git(wt, "status", "--porcelain", "-uall")).toBe("");
+    fs.writeFileSync(path.join(wt, "new.txt"), "n");
+    git(wt, "add", "-A");
+    git(wt, "commit", "-qm", "x");
+    git(wt, "reset", "--hard", "HEAD~1");
+    mainIntact(main);
+  });
+
+  it("ignored only in main's uncommitted .gitignore: linked through the exclude fallback, survives add -A + reset --hard", () => {
+    const { main, create, wtPath } = setup("ignmain", linkRules);
+    createFileStructure(main, mainFiles);
+    fs.writeFileSync(path.join(main, ".gitignore"), "data/\n");
+    const r = create("feat");
+    expect(r.code, r.out).toBe(0);
+    const wt = wtPath("feat");
+    expect(isLink(path.join(wt, "data"))).toBe(true);
+    expect(read(path.join(main, ".git/info/exclude"))).toContain("/data\n");
+    expect(git(wt, "status", "--porcelain", "-uall")).toBe("");
+    git(wt, "add", "-A");
+    git(wt, "reset", "--hard");
+    mainIntact(main);
+  });
+});
+
 describe("remove refuses worktrees with initialised submodules unless --force", () => {
   function subSetup(name: string) {
     const s = setup(name, { files: [] });

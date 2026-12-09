@@ -349,7 +349,7 @@ describe("git-wt CLI data-loss regressions (real fs/git)", () => {
     for (const p of cleanups.splice(0)) fs.rmSync(p, { recursive: true, force: true });
   });
 
-  it("a link to a NON-ignored dir never writes info/exclude; untracked work under that path elsewhere still blocks remove", () => {
+  it("a NON-ignored dir is neither linked nor written to info/exclude; untracked work under that path elsewhere still blocks remove", () => {
     const root = tmp("excl");
     const main = path.join(root, "repo");
     fs.mkdirSync(main);
@@ -358,9 +358,11 @@ describe("git-wt CLI data-loss regressions (real fs/git)", () => {
     });
     createFileStructure(main, { "shared/s.txt": "main-untracked" });
 
-    expect(run(main, "create", "feat", "--from", base, "--local").code).toBe(0);
+    const c = run(main, "create", "feat", "--from", base, "--local");
+    expect(c.code, c.out).toBe(0);
+    expect(c.out).toMatch(/'shared' \(symlink\): it is not gitignored, so it was not linked/);
     const feat = path.join(root, "repo--feat");
-    expect(fs.lstatSync(path.join(feat, "shared")).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(path.join(feat, "shared"))).toBe(false);
     const exclude = path.join(main, ".git/info/exclude");
     expect(fs.existsSync(exclude) ? fs.readFileSync(exclude, "utf-8") : "").not.toMatch(/shared/);
     // still visible in the main checkout
@@ -382,17 +384,18 @@ describe("git-wt CLI data-loss regressions (real fs/git)", () => {
     expect(fs.readFileSync(path.join(main, "shared/s.txt"), "utf-8")).toBe("main-untracked");
   });
 
-  it("a junctioned untracked .claude does not surface main's working-copy changes as dirty", () => {
+  it("a hand-made junction to an untracked, non-ignored .claude does not surface main's working-copy changes as dirty", () => {
     const root = tmp("claude");
     const main = path.join(root, "repo");
     fs.mkdirSync(main);
     const base = initRepo(main, {
-      ".git-wt.json": cfg({ worktreeDir: "../{repo}--{branch}", files: [{ pattern: ".claude", strategy: "symlink" }] }),
+      ".git-wt.json": cfg({ worktreeDir: "../{repo}--{branch}", files: [] }),
     });
     createFileStructure(main, { ".claude/settings.json": "{}\n" }); // untracked, not ignored
     expect(run(main, "create", "feat", "--from", base, "--local").code).toBe(0);
     const feat = path.join(root, "repo--feat");
-    expect(fs.lstatSync(path.join(feat, ".claude")).isSymbolicLink()).toBe(true);
+    // file rules no longer link a non-ignored path; a user's own link is still only unlinked by remove
+    fs.symlinkSync(path.join(main, ".claude"), path.join(feat, ".claude"), process.platform === "win32" ? "junction" : "dir");
     createFileStructure(main, { ".claude/settings.json": "{\"x\":1}\n", ".claude/settings.local.json": "{}\n" });
     expect(git(feat, "status", "--porcelain", "-uall")).toMatch(/\.claude\//); // git does see them
     const r = run(main, "remove", "feat", "--yes");

@@ -118,6 +118,7 @@ describe("core/files", () => {
       fs.writeFileSync(path.join(vscodeDir, "settings.json"), "{}");
 
       const dest = gitDir(path.join(ctx.root, "worktree"));
+      fs.writeFileSync(path.join(dest, ".gitignore"), ".vscode/\n");
 
       applyFileRules(
         [{ pattern: ".vscode", strategy: "symlink" }],
@@ -179,7 +180,7 @@ describe("core/files directory symlink rules (real git)", () => {
     repo.cleanup();
   });
 
-  it("links nested gitignored dirs (creating parents) and never excludes a path that is not ignored in main", () => {
+  it("links nested gitignored dirs (creating parents); a path that is not ignored is neither linked nor excluded", () => {
     createFileStructure(repo.repoRoot, { ".gitignore": ".suite/verified/\ndata/\n" });
     repo.git("add", ".");
     repo.git("commit", "-m", "ignore");
@@ -199,12 +200,14 @@ describe("core/files directory symlink rules (real git)", () => {
       repo.repoRoot,
       wt,
     );
-    for (const rel of [".suite/verified", "data", "shared"]) {
+    for (const rel of [".suite/verified", "data"]) {
       expect(fs.lstatSync(path.join(wt, rel)).isSymbolicLink()).toBe(true);
     }
     expect(fs.readFileSync(path.join(wt, "data/d.txt"), "utf-8")).toBe("d");
-    // `shared` is not ignored in main: the shared exclude file must stay untouched,
-    // so `shared/` work in main and other worktrees stays visible.
+    // `shared` is not ignored: git in the worktree would act on main's files through
+    // a link, so none is created; and the shared exclude file stays untouched, so
+    // `shared/` work in main and other worktrees stays visible.
+    expect(fs.existsSync(path.join(wt, "shared"))).toBe(false);
     expect(readExclude()).toBe(before);
     expect(ensureLinkIgnored(repo.repoRoot, wt, "shared")).toBe(false);
     expect(readExclude()).toBe(before);
