@@ -89,9 +89,15 @@ describe("create-time writes stay inside the worktree", () => {
     for (const p of [".", "./", "x/..", "..", "../x", "a/../..", "/etc", "C:/x", "C:x", "\\\\server\\share", ""]) {
       expect(isPatternSafe(p), p).toBe(false);
     }
-    for (const p of [".env", "apps/*/.env*", ".suite/verified", "..data"]) {
+    for (const p of [".env", "apps/*/.env*", ".suite/verified", "..data", ".gitignore", ".github", ".git-wt.json"]) {
       expect(isPatternSafe(p), p).toBe(true);
     }
+  });
+
+  it("isPatternSafe rejects any pattern with a .git component (any case)", () => {
+    const bad = [".git", ".git/", ".git/hooks", "x/.git", "x/.GIT/config", "a/../.git", ".Git"];
+    if (process.platform === "win32") bad.push(".git.", ".git ", "x\\.git");
+    for (const p of bad) expect(isPatternSafe(p), p).toBe(false);
   });
 
   it("safeSymlink refuses a destination below a link and never removes through it", () => {

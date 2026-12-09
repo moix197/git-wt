@@ -282,3 +282,23 @@ describe("shared JSON stores under parallel sessions", () => {
     void root;
   }, 120_000);
 });
+
+describe("file rules never touch the worktree's .git", () => {
+  for (const strategy of ["symlink", "copy"]) {
+    it(`a '.*' ${strategy} rule leaves .git alone; commits in the worktree do not move main`, () => {
+      const { main, base, create, wtPath } = setup("dotgit", { files: [{ pattern: ".*", strategy }] }, { ".env": "E=1\n" });
+      const r = create("feat");
+      expect(r.code, r.out).toBe(0);
+      const wt = wtPath("feat");
+      expect(isLink(path.join(wt, ".git"))).toBe(false);
+      expect(fs.statSync(path.join(wt, ".git")).isFile()).toBe(true);
+      const mainHead = git(main, "rev-parse", base);
+      fs.writeFileSync(path.join(wt, "x.txt"), "x");
+      git(wt, "add", "x.txt");
+      git(wt, "commit", "-qm", "x");
+      expect(git(main, "rev-parse", base)).toBe(mainHead);
+      expect(git(main, "rev-parse", "--abbrev-ref", "HEAD")).toBe(base);
+      expect(git(wt, "rev-parse", "--abbrev-ref", "HEAD")).toBe("feat");
+    });
+  }
+});

@@ -1,6 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
-import { assertWritableInWorktree, escapes, isJunction, linkAtOrAbove, safeSymlink, UnsafeWriteError } from "../platform/fs.js";
+import {
+  assertWritableInWorktree,
+  escapes,
+  hasGitComponent,
+  isJunction,
+  lexicalPath,
+  linkAtOrAbove,
+  safeSymlink,
+  samePath,
+  UnsafeWriteError,
+} from "../platform/fs.js";
 import { exec } from "../platform/shell.js";
 import type { FileRule } from "../types.js";
 
@@ -62,11 +72,29 @@ export function isPathSafe(resolvedPath: string, repoRoot: string): boolean {
 /**
  * A rule pattern must name something strictly inside the checkout: not
  * absolute, and not normalising to the root (`.`, `x/..`) or above it (`..`).
+ * It must not name a `.git` either (as any component, any case): the
+ * worktree's `.git` file ties it to its own registration; replacing it with
+ * main's `.git` would make commits in the worktree move main's branches.
  */
 export function isPatternSafe(pattern: string): boolean {
   if (!pattern || path.isAbsolute(pattern) || /^[a-zA-Z]:/.test(pattern) || /^[\\/]/.test(pattern)) return false;
   const norm = path.normalize(pattern).replace(/[\\/]+$/, "");
+  if (hasGitComponent(pattern) || hasGitComponent(norm)) return false;
   return norm !== "" && norm !== "." && norm !== ".." && !norm.startsWith(`..${path.sep}`);
+}
+
+/**
+ * True if an expanded match is, or lies in, a `.git` on either side: the
+ * source in main or the destination in the worktree (long names compared, so
+ * an 8.3 alias or a wildcard such as `.*` cannot reach it).
+ */
+function touchesGitDir(source: string, dest: string, repoRoot: string, worktreePath: string): boolean {
+  const rel = path.relative(repoRoot, source);
+  return (
+    hasGitComponent(rel) ||
+    hasGitComponent(path.relative(lexicalPath(repoRoot), lexicalPath(source))) ||
+    hasGitComponent(path.relative(lexicalPath(worktreePath), lexicalPath(dest)))
+  );
 }
 
 /** True if the tree at `dir` contains a symlink/junction (not following any). */
@@ -99,7 +127,7 @@ export function applyFileRules(
 ): void {
   for (const rule of rules) {
     if (!isPatternSafe(rule.pattern)) {
-      console.warn(`Skipping unsafe pattern '${rule.pattern}': it must name a path inside the checkout.`);
+      console.warn(`Skipping unsafe pattern '${rule.pattern}': it must name a path inside the checkout, and not a .git.`);
       continue;
     }
     const sources = expandPattern(rule.pattern, repoRoot);
@@ -114,6 +142,11 @@ export function applyFileRules(
       const relPath = path.relative(repoRoot, source);
       const dest = path.join(worktreePath, relPath);
       const shown = relPath.split(path.sep).join("/");
+
+      if (touchesGitDir(source, dest, repoRoot, worktreePath)) {
+        console.warn(`Skipping '${shown}' (${rule.strategy}): file rules never touch a .git.`);
+        continue;
+      }
 
       // A link above the destination means it lives in the link's target.
       const parentLink = linkAtOrAbove(worktreePath, path.dirname(dest));
@@ -187,6 +220,17 @@ export function escapeIgnorePattern(rel: string): string {
 export function ensureLinkIgnored(mainRoot: string, worktreePath: string, relPath: string): boolean {
   const rel = relPath.split(path.sep).join("/");
   const git = (cwd: string, args: string[]) => exec("git", ["-C", cwd, ...args]);
+
+  // `git -C <dir>` walks up to a parent repository when <dir> has no usable
+  // .git: only ask git about directories it resolves to themselves.
+  const isOwnTop = (dir: string) => {
+    try {
+      return samePath(git(dir, ["rev-parse", "--show-toplevel"]), dir);
+    } catch {
+      return false;
+    }
+  };
+  if (!isOwnTop(mainRoot) || !isOwnTop(worktreePath)) return false;
 
   // 1. Must be ignored in the main checkout (exit 0 = ignored; tracked paths are never reported).
   try {

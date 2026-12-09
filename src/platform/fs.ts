@@ -44,6 +44,67 @@ export function isPathInside(p: string, root: string): boolean {
   return c === r || c.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
 }
 
+function components(abs: string): { root: string; parts: string[] } {
+  const { root } = path.parse(abs);
+  return { root, parts: abs.slice(root.length).split(/[\\/]+/).filter(Boolean) };
+}
+
+/**
+ * Comparison form of a path that names the same directory ENTRY, not where it
+ * leads: absolute, normalised separators, no trailing separator, 8.3 short
+ * names expanded and case folded on Windows, but no symlink/junction is ever
+ * followed (expansion stops at the first link; the rest is kept as written).
+ * Two different link-reached paths into one directory stay different.
+ */
+export function lexicalPath(p: string): string {
+  const { root, parts } = components(path.resolve(p));
+  let cur = root;
+  let i = 0;
+  for (; i < parts.length; i++) {
+    const next = path.join(cur, parts[i]);
+    try {
+      if (fs.lstatSync(next).isSymbolicLink()) break;
+      cur = fs.realpathSync.native(next); // `cur` has no link, `next` is not one: only names are expanded
+    } catch {
+      break;
+    }
+  }
+  const out = path.join(cur, ...parts.slice(i));
+  return process.platform === "win32" ? out.toLowerCase() : out;
+}
+
+/** The first strict ancestor of `p` that is a symlink/junction, or null (lstat only, never followed). */
+export function linkedAncestor(p: string): string | null {
+  const { root, parts } = components(path.resolve(p));
+  let cur = root;
+  for (const part of parts.slice(0, -1)) {
+    cur = path.join(cur, part);
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) return cur;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** True if `p` itself is a symlink/junction (not followed). */
+export function isLinkPath(p: string): boolean {
+  return isLink(p);
+}
+
+/**
+ * True if any component of `p` names `.git` (case-insensitive; on Windows
+ * also `.git.` / `.git ` which the filesystem treats as `.git`).
+ */
+export function hasGitComponent(p: string): boolean {
+  return p.split(/[\\/]+/).some((part) => {
+    let n = part.toLowerCase();
+    if (process.platform === "win32") n = n.replace(/[. ]+$/, "");
+    return n === ".git";
+  });
+}
+
 export type LstatFn = (p: string) => { isSymbolicLink(): boolean };
 
 /**
@@ -89,6 +150,11 @@ export function assertWritableInWorktree(root: string, dest: string, allowLinkAt
   const rel = path.relative(path.resolve(root), path.resolve(dest));
   if (rel === "" || escapes(rel)) {
     throw new UnsafeWriteError(`refusing to write ${dest}: not inside the worktree ${root}`);
+  }
+  // The worktree's `.git` (and anything below a `.git`) is git's, never a file rule's;
+  // the long-name form catches 8.3 aliases such as `GIT~1`.
+  if (hasGitComponent(rel) || hasGitComponent(path.relative(lexicalPath(root), lexicalPath(dest)))) {
+    throw new UnsafeWriteError(`refusing to write ${dest}: it is or lies inside a .git`);
   }
   const link = linkAtOrAbove(root, allowLinkAtDest ? path.dirname(dest) : dest);
   if (link) throw new UnsafeWriteError(`refusing to write ${dest}: ${link} is a link`);
