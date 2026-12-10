@@ -86,7 +86,9 @@ describe("core/worktree", () => {
 
       // Write metadata directly to the git dir
       const gitDir = repo.git("rev-parse", "--git-common-dir");
-      const metaPath = path.join(gitDir, "git-wt-meta.json");
+      // --git-common-dir is relative (".git"): resolve it against the mock repo,
+      // not the process cwd, or this writes into the real checkout's .git.
+      const metaPath = path.join(path.resolve(repo.repoRoot, gitDir), "git-wt-meta.json");
       const store = { worktrees: { "my-feature": meta } };
       fs.writeFileSync(metaPath, JSON.stringify(store));
 

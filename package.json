@@ -30,12 +30,6 @@
   },
   "packageManager": "pnpm@11.5.2",
   "files": [
-    "dist",
-    "src",
-    "tests",
-    "tsconfig.json",
-    "tsup.config.ts",
-    "vitest.config.ts",
-    ".claude/settings.local.json"
+    "dist"
   ]
 }
